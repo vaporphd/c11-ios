@@ -139,6 +139,50 @@ int main(void) {
         bpl_value_free(arc);
     }
 
+    /* Apple encodes some IDs as 128-bit integers; the low word must decode. */
+    {
+        uint8_t wide[58];
+        memset(wide, 0, sizeof(wide));
+        memcpy(wide, "bplist00", 8);
+        wide[8] = 0x14; /* integer, 16 bytes */
+        static const uint8_t low[] = {0xf1, 0xa3, 0x5c, 0xdc, 0xbd, 0x70, 0x23, 0x27};
+        memcpy(wide + 9 + 8, low, sizeof(low));
+        wide[25] = 8;                     /* offset table entry */
+        wide[32] = 1;                     /* offset size */
+        wide[33] = 1;                     /* ref size */
+        wide[41] = 1;                     /* object count */
+        wide[57] = 25;                    /* offset table position */
+        bpl_value *v = bpl_decode(wide, sizeof(wide));
+        CHECK(v != NULL);
+        CHECK(v->kind == BPL_INT);
+        CHECK((uint64_t)v->integer == 0xf1a35cdcbd702327ULL);
+        bpl_value_free(v);
+    }
+
+    /* Large data bodies must not hit the small-body fast path. */
+    {
+        uint8_t *blob = malloc(4096);
+        CHECK(blob != NULL);
+        for (size_t i = 0; i < 4096; i++) {
+            blob[i] = (uint8_t)(i * 7);
+        }
+        bpl_arch *large = bpl_arch_new();
+        CHECK(large != NULL);
+        bpl_obj *data = bpl_data(blob, 4096);
+        CHECK(data != NULL);
+        uint8_t large_buf[8192];
+        size_t large_len = bpl_arch_encode(large, data, large_buf, sizeof(large_buf));
+        bpl_arch_free(large);
+        bpl_free(data);
+        free(blob);
+        CHECK(large_len > 0);
+        bpl_value *arc = bpl_decode(large_buf, large_len);
+        CHECK(arc != NULL);
+        bpl_value *root = bpl_archive_root(arc);
+        CHECK(root != NULL && root->kind == BPL_DATA && root->data_len == 4096);
+        bpl_value_free(arc);
+    }
+
     /* Truncated input must fail, not read past the buffer. */
     CHECK(bpl_decode(buf, 10) == NULL);
 

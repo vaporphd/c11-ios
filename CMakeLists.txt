@@ -22,6 +22,7 @@ add_library(c11_ios STATIC
     src/bplist.c
     src/dtx.c
     src/ax.c
+    src/axp.c
 )
 target_include_directories(c11_ios
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -80,6 +81,15 @@ add_test(NAME rsd COMMAND c11-ios-rsd-test)
 add_executable(c11-ios-launch tools/launch.c)
 target_include_directories(c11-ios-launch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(c11-ios-launch PRIVATE c11_ios)
+
+add_executable(c11-ios-axp tools/axp.c)
+target_include_directories(c11-ios-axp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-axp PRIVATE c11_ios)
+
+add_executable(c11-ios-axp-test tests/axp_test.c)
+target_include_directories(c11-ios-axp-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-axp-test PRIVATE c11_ios)
+add_test(NAME axp COMMAND c11-ios-axp-test)
 
 add_executable(c11-ios-ax tools/ax.c)
 target_include_directories(c11-ios-ax PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

@@ -126,3 +126,26 @@ focused element's `PlatformElementValue_v1` bytes wrapped as an
 `AXAuditElement_v1` archive and the attribute name wrapped as
 `AXAuditElementAttribute_v1`. `c11-ios-ax --json` prints caption, platform
 identifier, label, value and identifier per element.
+
+## AXP tree with frames (2026-12-06)
+
+The audit inspector returns no geometry (`Frame`, `Role` and `Enabled` all
+come back empty), so the frames live in AccessibilityPlatformTranslation.
+`remoteAXService` is a native DTX service (no check-in). The flow:
+
+1. `clientNeedsAccessibility:` with an archived `true`.
+2. Wait for the first `processDataFromRemoteDevice:` push; some builds drop a
+   request that arrives before the subscription is active.
+3. `processDataFromHost:` with an archived `AXPTranslatorRequest`. DTX wraps
+   arguments as archived objects, so the request archive travels as the root
+   `NSData` of an outer archive — sending it bare gets no answer.
+4. Request type 4 returns the frontmost app's `AXPTranslationObject`; type 5
+   returns an `NSDictionary` of element attributes keyed by AXP attribute
+   number. Frame 21 is an `NSValue` holding `NSStringFromRect`; children come
+   from navigation order 9 (fallback 8).
+
+`c11-ios-axp` walks the frontmost app and prints role, label, identifier and
+frame per element. The archive builder keeps plain integers/bools plain and
+uses UIDs only for references, matching what `NSKeyedArchiver` writes.
+Apple writes some IDs as 128-bit integers, so the plist reader keeps the low
+word of a 16-byte integer.

@@ -66,6 +66,15 @@ bpl_obj *bpl_int(int64_t value) {
     return o;
 }
 
+bpl_obj *bpl_bool(bool value) {
+    bpl_obj *o = calloc(1, sizeof(*o));
+    if (o != NULL) {
+        o->kind = BPL_BOOL;
+        o->integer = value ? 1 : 0;
+    }
+    return o;
+}
+
 bpl_obj *bpl_ref(bpl_obj *target) {
     bpl_obj *o = calloc(1, sizeof(*o));
     if (o != NULL) {
@@ -226,13 +235,15 @@ static int flatten(flat *f, bpl_obj *o) {
 
 static int encode_body(flat *f, bpl_obj *o, size_t ref_size) {
     uint8_t small[1024];
-    out_buf b = {.buf = small, .len = 0, .cap = sizeof(small), .ok = 1};
-    out_buf *out = &b;
     size_t need = 1 + (o->kind == BPL_STRING ? strlen(o->string) : 0) +
-                  (o->item_count + o->pair_count) * ref_size;
-    if (need > sizeof(small)) {
+                  (o->kind == BPL_DATA ? o->data_len : 0) +
+                  (o->item_count + o->pair_count) * ref_size + 16;
+    uint8_t *buf = need <= sizeof(small) ? small : malloc(need);
+    if (buf == NULL) {
         return -1;
     }
+    out_buf b = {.buf = buf, .len = 0, .cap = need, .ok = 1};
+    out_buf *out = &b;
     switch (o->kind) {
     case BPL_STRING: {
         size_t n = strlen(o->string);
@@ -243,6 +254,11 @@ static int encode_body(flat *f, bpl_obj *o, size_t ref_size) {
     case BPL_INT: {
         size_t n = int_bytes(o->integer);
         encode_int(out, o->integer, n);
+        break;
+    }
+    case BPL_BOOL: {
+        uint8_t marker = o->integer ? 0x09 : 0x08;
+        out_bytes(out, &marker, 1);
         break;
     }
     case BPL_DATA:
@@ -271,14 +287,23 @@ static int encode_body(flat *f, bpl_obj *o, size_t ref_size) {
         return -1;
     }
     if (!out->ok) {
+        if (buf != small) {
+            free(buf);
+        }
         return -1;
     }
     f->bodies[o->index] = malloc(out->len);
     if (f->bodies[o->index] == NULL) {
+        if (buf != small) {
+            free(buf);
+        }
         return -1;
     }
     memcpy(f->bodies[o->index], out->buf, out->len);
     f->lens[o->index] = out->len;
+    if (buf != small) {
+        free(buf);
+    }
     return 0;
 }
 
@@ -536,12 +561,14 @@ static bpl_value *decode_object(decoder *d, uint64_t index, int depth) {
         break;
     case 0x1: {
         size_t n = (size_t)1 << info;
-        if (pos + n > d->len || n > 8) {
+        if (pos + n > d->len || n > 16) {
             return NULL;
         }
         v = new_value(BPL_INT);
         if (v) {
-            v->integer = (int64_t)read_be(d->p + pos, n);
+            /* Apple writes some IDs as 128-bit integers; keep the low word. */
+            v->integer = (int64_t)(n <= 8 ? read_be(d->p + pos, n)
+                                          : read_be(d->p + pos + n - 8, 8));
         }
         break;
     }
@@ -813,6 +840,8 @@ static bpl_obj *arch_scalar(bpl_arch *a, const bpl_obj *value) {
         copy = bpl_data(value->data, value->data_len);
     } else if (value->kind == BPL_INT) {
         copy = bpl_int(value->integer);
+    } else if (value->kind == BPL_BOOL) {
+        copy = bpl_bool(value->integer != 0);
     }
     if (copy == NULL) {
         return NULL;

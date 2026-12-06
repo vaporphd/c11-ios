@@ -837,6 +837,59 @@ bpl_value *dtx_wait_event(dtx_conn *conn, const char *selector, char *err, size_
     }
 }
 
+int dtx_wait_event_raw(dtx_conn *conn, const char *selector, uint8_t **out, size_t *outlen,
+                       char *err, size_t errlen) {
+    *out = NULL;
+    *outlen = 0;
+    for (;;) {
+        dtx_message m = {0};
+        if (read_fragment(conn, &m, err, errlen) != 0) {
+            return -1;
+        }
+        if (m.type == DTX_MSG_DISPATCH && m.conversation == 0) {
+            bpl_value *name = message_selector(&m);
+            int matches = name != NULL && name->kind == BPL_STRING &&
+                          strcmp(name->string, selector) == 0;
+            bpl_value_free(name);
+            if (matches) {
+                const uint8_t *p = m.body + DTX_PAYLOAD_HEADER + 16;
+                const uint8_t *end = m.body + DTX_PAYLOAD_HEADER + m.aux_size;
+                int ok = 0;
+                if (p + 8 <= end) {
+                    uint32_t key = get_le32(p);
+                    p += 4;
+                    if ((key & 0xff) == 10 && p + 4 <= end) {
+                        uint32_t tag = get_le32(p);
+                        p += 4;
+                        if ((tag & 0xff) == 2 && p + 4 <= end) {
+                            uint32_t n = get_le32(p);
+                            p += 4;
+                            if (p + n <= end) {
+                                uint8_t *copy = malloc(n ? n : 1);
+                                if (copy != NULL) {
+                                    memcpy(copy, p, n);
+                                    *out = copy;
+                                    *outlen = n;
+                                    ok = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                (void)reply_ok(conn, &m);
+                message_free(&m);
+                if (!ok) {
+                    snprintf(err, errlen, "dtx: %s carried no buffer argument", selector);
+                    return -1;
+                }
+                return 0;
+            }
+            (void)reply_ok(conn, &m);
+        }
+        message_free(&m);
+    }
+}
+
 /* --------------------------------------------------------------- */
 /* Public API                                                      */
 /* --------------------------------------------------------------- */
