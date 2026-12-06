@@ -38,6 +38,14 @@ void dtx_close(dtx_conn *conn);
 /* Opens a named service channel; returns its code or -1. */
 int dtx_open_channel(dtx_conn *conn, const char *identifier, char *err, size_t errlen);
 
+/* Sends a selector without waiting for a reply (notifications). */
+int dtx_send(dtx_conn *conn, int channel, const char *selector, const dtx_arg *args,
+             size_t arg_count, char *err, size_t errlen);
+
+/* Waits for a device-initiated DISPATCH with the given selector and returns
+ * its first argument (unarchived when possible). */
+bpl_value *dtx_wait_event(dtx_conn *conn, const char *selector, char *err, size_t errlen);
+
 /* Invokes a selector. The reply payload is unarchived when possible; the
  * caller frees it with bpl_value_free. */
 bpl_value *dtx_invoke(dtx_conn *conn, int channel, const char *selector, const dtx_arg *args,

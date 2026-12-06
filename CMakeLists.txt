@@ -80,6 +80,10 @@ add_executable(c11-ios-launch tools/launch.c)
 target_include_directories(c11-ios-launch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(c11-ios-launch PRIVATE c11_ios)
 
+add_executable(c11-ios-ax tools/ax.c)
+target_include_directories(c11-ios-ax PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-ax PRIVATE c11_ios)
+
 add_executable(c11-ios-dtx tools/dtx.c)
 target_include_directories(c11-ios-dtx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(c11-ios-dtx PRIVATE c11_ios)

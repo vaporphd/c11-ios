@@ -623,6 +623,221 @@ static int dtx_handshake(dtx_conn *conn, char *err, size_t errlen) {
 }
 
 /* --------------------------------------------------------------- */
+/* Incoming messages                                               */
+/* --------------------------------------------------------------- */
+
+static bpl_value *primitive_value(const uint8_t **p, const uint8_t *end);
+
+static bpl_value *string_value(const uint8_t *data, size_t len) {
+    bpl_value *v = calloc(1, sizeof(*v));
+    if (v == NULL) {
+        return NULL;
+    }
+    v->kind = BPL_STRING;
+    v->string = malloc(len + 1);
+    if (v->string == NULL) {
+        free(v);
+        return NULL;
+    }
+    memcpy(v->string, data, len);
+    v->string[len] = 0;
+    return v;
+}
+
+static bpl_value *integer_value(int64_t value) {
+    bpl_value *v = calloc(1, sizeof(*v));
+    if (v != NULL) {
+        v->kind = BPL_INT;
+        v->integer = value;
+    }
+    return v;
+}
+
+static bpl_value *primitive_value(const uint8_t **p, const uint8_t *end) {
+    if (*p + 4 > end) {
+        return NULL;
+    }
+    uint32_t tag = get_le32(*p);
+    *p += 4;
+    switch (tag & 0xff) {
+    case 10:
+        return NULL; /* NULL: no value */
+    case 1: {
+        if (*p + 4 > end) {
+            return NULL;
+        }
+        uint32_t n = get_le32(*p);
+        *p += 4;
+        if (*p + n > end) {
+            return NULL;
+        }
+        bpl_value *v = string_value(*p, n);
+        *p += n;
+        return v;
+    }
+    case 2: {
+        if (*p + 4 > end) {
+            return NULL;
+        }
+        uint32_t n = get_le32(*p);
+        *p += 4;
+        if (*p + n > end) {
+            return NULL;
+        }
+        bpl_value *v = NULL;
+        if (n > 0) {
+            bpl_value *archive = bpl_decode(*p, n);
+            if (archive != NULL) {
+                v = bpl_unarchive(archive);
+                bpl_value_free(archive);
+            }
+        }
+        *p += n;
+        return v;
+    }
+    case 3: {
+        if (*p + 4 > end) {
+            return NULL;
+        }
+        int32_t n = (int32_t)get_le32(*p);
+        *p += 4;
+        return integer_value(n);
+    }
+    case 6: {
+        if (*p + 8 > end) {
+            return NULL;
+        }
+        uint64_t n = 0;
+        for (int i = 7; i >= 0; i--) {
+            n = (n << 8) | (*p)[i];
+        }
+        *p += 8;
+        return integer_value((int64_t)n);
+    }
+    case 9: {
+        if (*p + 8 > end) {
+            return NULL;
+        }
+        *p += 8;
+        return NULL;
+    }
+    case 0xf0: {
+        /* Nested dictionary: skip its 8-byte length header and body. */
+        if (*p + 12 > end) {
+            return NULL;
+        }
+        uint64_t body = 0;
+        for (int i = 7; i >= 0; i--) {
+            body = (body << 8) | (*p)[4 + i];
+        }
+        *p += 12;
+        if (*p + body > end) {
+            return NULL;
+        }
+        *p += body;
+        return NULL;
+    }
+    default:
+        return NULL;
+    }
+}
+
+static size_t parse_args(const uint8_t *aux, size_t len, bpl_value **out, size_t max) {
+    if (len < 16) {
+        return 0;
+    }
+    size_t count = 0;
+    const uint8_t *p = aux + 16;
+    const uint8_t *end = aux + len;
+    while (p < end && count < max) {
+        bpl_value *key = primitive_value(&p, end);
+        bpl_value_free(key);
+        if (p >= end) {
+            break;
+        }
+        bpl_value *value = primitive_value(&p, end);
+        if (value != NULL) {
+            out[count++] = value;
+        }
+    }
+    return count;
+}
+
+static bpl_value *message_selector(const dtx_message *m) {
+    size_t total = (size_t)get_le32(m->body + 8);
+    if (total < m->aux_size) {
+        return NULL;
+    }
+    const uint8_t *payload = m->body + DTX_PAYLOAD_HEADER + m->aux_size;
+    size_t payload_len = total - m->aux_size;
+    bpl_value *archive = bpl_decode(payload, payload_len);
+    bpl_value *root = archive ? bpl_archive_root(archive) : NULL;
+    bpl_value *selector = NULL;
+    if (root != NULL && root->kind == BPL_STRING) {
+        selector = string_value((const uint8_t *)root->string, strlen(root->string));
+    }
+    bpl_value_free(archive);
+    return selector;
+}
+
+int dtx_send(dtx_conn *conn, int channel, const char *selector, const dtx_arg *args,
+             size_t arg_count, char *err, size_t errlen) {
+    if (send_dispatch(conn, channel, selector, args, arg_count, 0, NULL) != 0) {
+        snprintf(err, errlen, "dtx: send %s", selector);
+        return -1;
+    }
+    return 0;
+}
+
+bpl_value *dtx_wait_event(dtx_conn *conn, const char *selector, char *err, size_t errlen) {
+    for (;;) {
+        dtx_message m = {0};
+        if (read_fragment(conn, &m, err, errlen) != 0) {
+            return NULL;
+        }
+        if (getenv("C11_DTX_DEBUG")) {
+            fprintf(stderr, "dtx: incoming type=%u conv=%u id=%u ch=%d flags=0x%x\n", m.type,
+                    m.conversation, m.identifier, m.channel, m.transport_flags);
+            if (m.type == DTX_MSG_ERROR) {
+                size_t total = (size_t)get_le32(m.body + 8);
+                size_t len = total >= m.aux_size ? total - m.aux_size : 0;
+                bpl_value *archive = bpl_decode(m.body + DTX_PAYLOAD_HEADER + m.aux_size, len);
+                bpl_value *error = archive ? bpl_unarchive(archive) : NULL;
+                const bpl_value *info = error ? bpl_dict_get(error, "NSUserInfo") : NULL;
+                const bpl_value *msg = info ? bpl_dict_get(info, "NSLocalizedDescription") : NULL;
+                fprintf(stderr, "dtx: error: %s\n",
+                        msg && msg->kind == BPL_STRING ? msg->string : "(none)");
+                bpl_value_free(error);
+                bpl_value_free(archive);
+            }
+        }
+        if (m.type == DTX_MSG_DISPATCH && m.conversation == 0) {
+            bpl_value *name = message_selector(&m);
+            if (getenv("C11_DTX_DEBUG")) {
+                fprintf(stderr, "dtx: dispatch selector=%s\n",
+                        name && name->kind == BPL_STRING ? name->string : "?");
+            }
+            int matches = name != NULL && name->kind == BPL_STRING &&
+                          strcmp(name->string, selector) == 0;
+            bpl_value_free(name);
+            if (matches) {
+                bpl_value *args[8] = {0};
+                size_t count = parse_args(m.body + DTX_PAYLOAD_HEADER, m.aux_size, args, 8);
+                bpl_value *first = count > 0 ? args[0] : NULL;
+                for (size_t i = 1; i < count; i++) {
+                    bpl_value_free(args[i]);
+                }
+                (void)reply_ok(conn, &m);
+                message_free(&m);
+                return first;
+            }
+            (void)reply_ok(conn, &m);
+        }
+        message_free(&m);
+    }
+}
+
+/* --------------------------------------------------------------- */
 /* Public API                                                      */
 /* --------------------------------------------------------------- */
 

@@ -106,3 +106,17 @@ accessibility daemon) answer the RSD check-in with two framed plists
 
 NSKeyedArchiver UIDs index the `$objects` array, not the binary plist object
 table — a distinction that silently corrupts archives when mixed up.
+
+## Accessibility over DTX (2026-12-06)
+
+The AX daemon is a `.shim.remote` DTX service. After the two-plist check-in,
+the flow is: `deviceSetAppMonitoringEnabled:`, `deviceInspectorSetMonitoredEventType:`,
+then repeated `deviceInspectorMoveWithOptions:` (direction 4 = next). Each move
+publishes a `hostInspectorCurrentElementChanged:` DISPATCH whose first argument
+is an archived `AXAuditInspectorFocus_v1`.
+
+Two NSKeyedArchiver rules cost time and are now encoded: UID 0 always means
+`$null` (never a class), and passthrough values are
+`{"ObjectType":"passthrough","Value":X}` wrappers that must be unwrapped
+recursively. `c11-ios-ax` prints caption and platform identifier per focused
+element, matching a reference client's output.

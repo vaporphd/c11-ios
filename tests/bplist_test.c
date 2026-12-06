@@ -8,6 +8,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "bplist.h"
@@ -78,6 +79,36 @@ int main(void) {
     CHECK(plain->items[0]->kind == BPL_STRING && strcmp(plain->items[0]->string, "a") == 0);
     CHECK(plain->items[1]->kind == BPL_STRING && strcmp(plain->items[1]->string, "b") == 0);
     bpl_value_free(plain);
+    bpl_value_free(archive);
+
+    /* The archive builder round-trips a nested plain tree. */
+    bpl_obj **items = calloc(2, sizeof(bpl_obj *));
+    items[0] = bpl_string("x");
+    items[1] = bpl_string("y");
+    char **keys = calloc(2, sizeof(char *));
+    bpl_obj **vals = calloc(2, sizeof(bpl_obj *));
+    keys[0] = strdup("a");
+    vals[0] = bpl_int(1);
+    keys[1] = strdup("b");
+    vals[1] = bpl_array(items, 2);
+    bpl_obj *plain_tree = bpl_dict(keys, vals, 2);
+    bpl_arch *builder = bpl_arch_new();
+    CHECK(builder != NULL);
+    n = bpl_arch_encode(builder, plain_tree, buf, sizeof(buf));
+    CHECK(n > 0);
+    bpl_arch_free(builder);
+    bpl_free(plain_tree);
+    archive = bpl_decode(buf, n);
+    CHECK(archive != NULL);
+    bpl_value *roundtrip = bpl_unarchive(archive);
+    CHECK(roundtrip != NULL && roundtrip->kind == BPL_DICT);
+    CHECK(roundtrip->pair_count == 2);
+    const bpl_value *a = bpl_dict_get(roundtrip, "a");
+    const bpl_value *b = bpl_dict_get(roundtrip, "b");
+    CHECK(a != NULL && a->kind == BPL_INT && a->integer == 1);
+    CHECK(b != NULL && b->kind == BPL_ARRAY && b->item_count == 2);
+    CHECK(strcmp(b->items[1]->string, "y") == 0);
+    bpl_value_free(roundtrip);
     bpl_value_free(archive);
 
     /* Truncated input must fail, not read past the buffer. */

@@ -74,6 +74,14 @@ bpl_value *bpl_decode(const uint8_t *buf, size_t len);
  * the $top root points at. The returned pointer is owned by archive. */
 bpl_value *bpl_archive_root(const bpl_value *archive);
 
+/* Builds an NSKeyedArchiver archive from a plain value tree (strings, ints,
+ * arrays, dictionaries), adding the class metadata and UIDs. */
+typedef struct bpl_arch bpl_arch;
+bpl_arch *bpl_arch_new(void);
+/* Returns the encoded archive or 0. root is a plain value tree. */
+size_t bpl_arch_encode(bpl_arch *arch, const bpl_obj *root, uint8_t *out, size_t cap);
+void bpl_arch_free(bpl_arch *arch);
+
 /* Interprets an NSKeyedArchiver archive and returns a plain value tree
  * (UIDs resolved, NSArray/NSDictionary/NSString/NSNumber class wrappers
  * unwrapped). The caller owns the result. */

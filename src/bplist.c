@@ -709,6 +709,227 @@ static bpl_value *resolve(decoder *d, const bpl_value *archive, uint64_t uid, in
     return (bpl_value *)objects->items[uid];
 }
 
+/* ------------------------------------------------------------------ */
+/* NSKeyedArchiver builder                                             */
+/* ------------------------------------------------------------------ */
+
+struct bpl_arch {
+    bpl_obj **objects;
+    size_t count;
+    size_t cap;
+    size_t meta_dict;
+    size_t meta_array;
+};
+
+static size_t arch_push(bpl_arch *a, bpl_obj *obj) {
+    if (a->count == a->cap) {
+        size_t cap = a->cap ? a->cap * 2 : 16;
+        bpl_obj **grown = realloc(a->objects, cap * sizeof(*grown));
+        if (grown == NULL) {
+            return (size_t)-1;
+        }
+        a->objects = grown;
+        a->cap = cap;
+    }
+    a->objects[a->count] = obj;
+    return a->count++;
+}
+
+static bpl_obj *meta_object(const char *classname) {
+    char **keys = calloc(2, sizeof(char *));
+    bpl_obj **values = calloc(2, sizeof(bpl_obj *));
+    bpl_obj **classes = calloc(1, sizeof(bpl_obj *));
+    if (!keys || !values || !classes) {
+        return NULL;
+    }
+    classes[0] = bpl_string(classname);
+    keys[0] = strdup("$classes");
+    values[0] = bpl_array(classes, 1);
+    keys[1] = strdup("$classname");
+    values[1] = bpl_string(classname);
+    return bpl_dict(keys, values, 2);
+}
+
+bpl_arch *bpl_arch_new(void) {
+    bpl_arch *a = calloc(1, sizeof(*a));
+    if (a == NULL) {
+        return NULL;
+    }
+    /* UID 0 always means $null to NSKeyedUnarchiver, so reserve it. */
+    bpl_obj *null_obj = bpl_string("$null");
+    bpl_obj *dict_meta = meta_object("NSDictionary");
+    bpl_obj *array_meta = meta_object("NSArray");
+    if (null_obj == NULL || dict_meta == NULL || array_meta == NULL) {
+        bpl_free(null_obj);
+        bpl_free(dict_meta);
+        bpl_free(array_meta);
+        free(a);
+        return NULL;
+    }
+    if (arch_push(a, null_obj) == (size_t)-1) {
+        bpl_free(null_obj);
+        free(a);
+        return NULL;
+    }
+    a->meta_dict = arch_push(a, dict_meta);
+    a->meta_array = arch_push(a, array_meta);
+    if (a->meta_dict == (size_t)-1 || a->meta_array == (size_t)-1) {
+        bpl_arch_free(a);
+        return NULL;
+    }
+    return a;
+}
+
+static bpl_obj *arch_add(bpl_arch *a, const bpl_obj *value, int depth);
+
+static bpl_obj *arch_scalar(bpl_arch *a, const bpl_obj *value) {
+    bpl_obj *copy = NULL;
+    if (value->kind == BPL_STRING) {
+        copy = bpl_string(value->string);
+    } else if (value->kind == BPL_INT) {
+        copy = bpl_int(value->integer);
+    }
+    if (copy == NULL) {
+        return NULL;
+    }
+    size_t index = arch_push(a, copy);
+    if (index == (size_t)-1) {
+        bpl_free(copy);
+        return NULL;
+    }
+    return bpl_uid(index);
+}
+
+/* Encodes a bool as an int: NSKeyedArchiver writes numbers as plain ints. */
+static bpl_obj *arch_add(bpl_arch *a, const bpl_obj *value, int depth) {
+    if (value == NULL || depth > 32) {
+        return NULL;
+    }
+    if (value->kind == BPL_STRING || value->kind == BPL_INT || value->kind == BPL_BOOL) {
+        return arch_scalar(a, value);
+    }
+    if (value->kind == BPL_ARRAY) {
+        bpl_obj **refs = calloc(value->item_count ? value->item_count : 1, sizeof(bpl_obj *));
+        if (refs == NULL) {
+            return NULL;
+        }
+        for (size_t i = 0; i < value->item_count; i++) {
+            refs[i] = arch_add(a, value->items[i], depth + 1);
+            if (refs[i] == NULL) {
+                for (size_t j = 0; j < i; j++) {
+                    bpl_free(refs[j]);
+                }
+                free(refs);
+                return NULL;
+            }
+        }
+        char **keys = calloc(2, sizeof(char *));
+        bpl_obj **vals = calloc(2, sizeof(bpl_obj *));
+        if (!keys || !vals) {
+            free(keys);
+            free(vals);
+            free(refs);
+            return NULL;
+        }
+        keys[0] = strdup("$class");
+        vals[0] = bpl_uid(a->meta_array);
+        keys[1] = strdup("NS.objects");
+        vals[1] = bpl_array(refs, value->item_count);
+        bpl_obj *wrapper = bpl_dict(keys, vals, 2);
+        size_t index = wrapper ? arch_push(a, wrapper) : (size_t)-1;
+        return index == (size_t)-1 ? NULL : bpl_uid(index);
+    }
+    if (value->kind == BPL_DICT) {
+        size_t n = value->pair_count;
+        bpl_obj **key_refs = calloc(n ? n : 1, sizeof(bpl_obj *));
+        bpl_obj **val_refs = calloc(n ? n : 1, sizeof(bpl_obj *));
+        if (!key_refs || !val_refs) {
+            free(key_refs);
+            free(val_refs);
+            return NULL;
+        }
+        for (size_t i = 0; i < n; i++) {
+            bpl_obj *key = bpl_string(value->keys[i]);
+            if (key == NULL) {
+                return NULL;
+            }
+            key_refs[i] = arch_scalar(a, key);
+            bpl_free(key);
+            val_refs[i] = arch_add(a, value->values[i], depth + 1);
+            if (key_refs[i] == NULL || val_refs[i] == NULL) {
+                return NULL;
+            }
+        }
+        char **keys = calloc(3, sizeof(char *));
+        bpl_obj **vals = calloc(3, sizeof(bpl_obj *));
+        if (!keys || !vals) {
+            return NULL;
+        }
+        keys[0] = strdup("$class");
+        vals[0] = bpl_uid(a->meta_dict);
+        keys[1] = strdup("NS.keys");
+        vals[1] = bpl_array(key_refs, n);
+        keys[2] = strdup("NS.objects");
+        vals[2] = bpl_array(val_refs, n);
+        bpl_obj *wrapper = bpl_dict(keys, vals, 3);
+        size_t index = wrapper ? arch_push(a, wrapper) : (size_t)-1;
+        return index == (size_t)-1 ? NULL : bpl_uid(index);
+    }
+    return NULL;
+}
+
+size_t bpl_arch_encode(bpl_arch *arch, const bpl_obj *root, uint8_t *out, size_t cap) {
+    bpl_obj *root_uid = arch_add(arch, root, 0);
+    if (root_uid == NULL) {
+        return 0;
+    }
+    bpl_obj *objects = bpl_array(arch->objects, arch->count);
+    char **top_keys = calloc(1, sizeof(char *));
+    bpl_obj **top_vals = calloc(1, sizeof(bpl_obj *));
+    if (objects == NULL || !top_keys || !top_vals) {
+        return 0;
+    }
+    top_keys[0] = strdup("root");
+    top_vals[0] = root_uid;
+    bpl_obj *top = bpl_dict(top_keys, top_vals, 1);
+
+    char **keys = calloc(4, sizeof(char *));
+    bpl_obj **vals = calloc(4, sizeof(bpl_obj *));
+    if (!keys || !vals) {
+        return 0;
+    }
+    keys[0] = strdup("$archiver");
+    vals[0] = bpl_string("NSKeyedArchiver");
+    keys[1] = strdup("$objects");
+    vals[1] = objects;
+    keys[2] = strdup("$top");
+    vals[2] = top;
+    keys[3] = strdup("$version");
+    vals[3] = bpl_int(100000);
+    bpl_obj *archive = bpl_dict(keys, vals, 4);
+    if (archive == NULL) {
+        return 0;
+    }
+    /* The $objects array took ownership of the objects. */
+    arch->objects = NULL;
+    arch->count = 0;
+    arch->cap = 0;
+    size_t n = bpl_encode(archive, out, cap);
+    bpl_free(archive);
+    return n;
+}
+
+void bpl_arch_free(bpl_arch *arch) {
+    if (arch == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < arch->count; i++) {
+        bpl_free(arch->objects[i]);
+    }
+    free(arch->objects);
+    free(arch);
+}
+
 static bpl_value *clone_scalar(const bpl_value *v) {
     bpl_value *out = calloc(1, sizeof(*out));
     if (out == NULL) {
