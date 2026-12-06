@@ -1,0 +1,66 @@
+/*
+ * c11-ios — include/c11_ios.h
+ * Copyright (c) 2026 Aleksey Cherkasskiy
+ * SPDX-License-Identifier: MIT
+ *
+ * C11 client for iOS device services: usbmuxd/lockdown transport, DTX, and the
+ * instruments/installation services built on it.
+ *
+ * Concurrency contract: every callback runs on the library's single serialized
+ * loop thread. Never block inside a callback and never call c11_ios_destroy
+ * from one; hand work to your own queue instead.
+ */
+
+#ifndef C11_IOS_H
+#define C11_IOS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct c11_ios c11_ios;
+
+/* Error codes. Negative values are failures. */
+enum {
+    C11_IOS_OK = 0,
+    C11_IOS_ERR_INVALID = -1,
+    C11_IOS_ERR_IO = -2,
+    C11_IOS_ERR_PROTOCOL = -3,
+    C11_IOS_ERR_NOT_FOUND = -4,
+    C11_IOS_ERR_TIMEOUT = -5,
+    C11_IOS_ERR_CLOSED = -6,
+};
+
+/* One attached device, as usbmuxd reports it. Strings are borrowed and stay
+ * valid only for the duration of the callback. */
+typedef struct {
+    const char *udid;
+    const char *name;
+    const char *product_type;
+    const char *ios_version;
+} c11_ios_device;
+
+typedef void (*c11_ios_devices_cb)(void *ctx, int status,
+                                   const c11_ios_device *devices, size_t count);
+
+/* Lifecycle. */
+c11_ios *c11_ios_create(void);
+void c11_ios_destroy(c11_ios *ios);
+
+/* Last error message on the calling thread's handle. */
+const char *c11_ios_last_error(c11_ios *ios);
+
+/* List devices attached to usbmuxd. The callback runs on the loop thread. */
+int c11_ios_list_devices(c11_ios *ios, c11_ios_devices_cb cb, void *ctx);
+
+/* Library version, e.g. "0.1.0". */
+const char *c11_ios_version(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* C11_IOS_H */

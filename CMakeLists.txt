@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.20)
+project(c11_ios VERSION 0.1.0 LANGUAGES C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS ON)
+
+add_library(c11_ios STATIC
+    src/api.c
+    src/usbmuxd.c
+)
+target_include_directories(c11_ios
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_options(c11_ios PRIVATE -Wall -Wextra -Wpedantic)
+find_library(COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
+target_link_libraries(c11_ios PUBLIC ${COREFOUNDATION_FRAMEWORK})
+
+add_executable(c11-ios-list tools/list.c)
+target_link_libraries(c11-ios-list PRIVATE c11_ios)
+
+enable_testing()
+add_executable(c11-ios-test tests/abi_test.c)
+target_link_libraries(c11-ios-test PRIVATE c11_ios)
+add_test(NAME abi COMMAND c11-ios-test)

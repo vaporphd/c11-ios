@@ -1,0 +1,118 @@
+/*
+ * c11-ios — src/api.c
+ * Copyright (c) 2026 Aleksey Cherkasskiy
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <dispatch/dispatch.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "internal.h"
+
+struct c11_ios {
+    dispatch_queue_t queue;
+    pthread_mutex_t mu;
+    char error[512];
+};
+
+typedef struct {
+    c11_ios *ios;
+    c11_ios_devices_cb cb;
+    void *ctx;
+} list_op;
+
+static void set_error(c11_ios *ios, const char *msg) {
+    pthread_mutex_lock(&ios->mu);
+    snprintf(ios->error, sizeof(ios->error), "%s", msg ? msg : "");
+    pthread_mutex_unlock(&ios->mu);
+}
+
+static void run_list(void *arg) {
+    list_op *op = arg;
+    c11_ios *ios = op->ios;
+    char err[512] = {0};
+    device_info *devices = NULL;
+    size_t count = 0;
+
+    int rc = usbmuxd_list_devices(&devices, &count, err, sizeof(err));
+    if (rc != C11_IOS_OK) {
+        set_error(ios, err);
+        op->cb(op->ctx, rc, NULL, 0);
+        free(op);
+        return;
+    }
+
+    c11_ios_device *view = calloc(count ? count : 1, sizeof(*view));
+    if (view == NULL) {
+        usbmuxd_free_devices(devices, count);
+        set_error(ios, "out of memory");
+        op->cb(op->ctx, C11_IOS_ERR_IO, NULL, 0);
+        free(op);
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        view[i].udid = devices[i].udid;
+        view[i].name = devices[i].name;
+        view[i].product_type = devices[i].product_type;
+        view[i].ios_version = devices[i].ios_version;
+    }
+
+    op->cb(op->ctx, C11_IOS_OK, view, count);
+
+    free(view);
+    usbmuxd_free_devices(devices, count);
+    free(op);
+}
+
+c11_ios *c11_ios_create(void) {
+    c11_ios *ios = calloc(1, sizeof(*ios));
+    if (ios == NULL) {
+        return NULL;
+    }
+    ios->queue = dispatch_queue_create("c11-ios.loop", DISPATCH_QUEUE_SERIAL);
+    if (ios->queue == NULL) {
+        free(ios);
+        return NULL;
+    }
+    pthread_mutex_init(&ios->mu, NULL);
+    return ios;
+}
+
+static void drain_noop(void *unused) { (void)unused; }
+
+void c11_ios_destroy(c11_ios *ios) {
+    if (ios == NULL) {
+        return;
+    }
+    /* Drain the serialized loop so no callback runs after destroy. */
+    dispatch_sync_f(ios->queue, NULL, drain_noop);
+    dispatch_release(ios->queue);
+    pthread_mutex_destroy(&ios->mu);
+    free(ios);
+}
+
+const char *c11_ios_last_error(c11_ios *ios) {
+    if (ios == NULL) {
+        return "invalid handle";
+    }
+    return ios->error;
+}
+
+int c11_ios_list_devices(c11_ios *ios, c11_ios_devices_cb cb, void *ctx) {
+    if (ios == NULL || cb == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    list_op *op = calloc(1, sizeof(*op));
+    if (op == NULL) {
+        return C11_IOS_ERR_IO;
+    }
+    op->ios = ios;
+    op->cb = cb;
+    op->ctx = ctx;
+    dispatch_async_f(ios->queue, op, run_list);
+    return C11_IOS_OK;
+}
+
+const char *c11_ios_version(void) { return "0.1.0"; }
