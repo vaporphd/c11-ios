@@ -18,6 +18,7 @@ add_library(c11_ios STATIC
     src/afc.c
     src/remotepairing.c
     src/tunnel.c
+    src/coredevice.c
 )
 target_include_directories(c11_ios
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -68,6 +69,14 @@ add_test(NAME xpc-writer COMMAND c11-ios-xpc-writer-test)
 add_executable(c11-ios-rsd-test tests/rsd_test.c src/rsd.c src/h2.c src/xpc.c src/xpc_writer.c)
 target_include_directories(c11-ios-rsd-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME rsd COMMAND c11-ios-rsd-test)
+
+add_executable(c11-ios-launch tools/launch.c)
+target_include_directories(c11-ios-launch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-launch PRIVATE c11_ios)
+
+add_executable(c11-ios-processes tools/processes.c)
+target_include_directories(c11-ios-processes PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-processes PRIVATE c11_ios)
 
 add_executable(c11-ios-screenshot tools/screenshot.c)
 target_include_directories(c11-ios-screenshot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

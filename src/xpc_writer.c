@@ -16,6 +16,7 @@
 #define XPC_TYPE_ARRAY 0x0000e000u
 #define XPC_TYPE_DICT 0x0000f000u
 #define XPC_TYPE_NULL 0x00001000u
+#define XPC_TYPE_DATA 0x00008000u
 
 void xpcw_init(xpc_writer *w, uint8_t *buf, size_t cap) {
     w->p = buf;
@@ -105,6 +106,13 @@ void xpcw_empty_dict(xpc_writer *w) {
     xpcw_u32(w, XPC_TYPE_DICT);
     xpcw_u32(w, 4);
     xpcw_u32(w, 0);
+}
+
+void xpcw_data(xpc_writer *w, const void *data, size_t len) {
+    xpcw_u32(w, XPC_TYPE_DATA);
+    xpcw_u32(w, (uint32_t)len);
+    w_bytes(w, data, len);
+    w_pad4(w);
 }
 
 void xpcw_null(xpc_writer *w) {

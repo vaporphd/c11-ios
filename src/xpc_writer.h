@@ -41,6 +41,7 @@ void xpcw_int64(xpc_writer *w, int64_t value);
 void xpcw_bool(xpc_writer *w, int value);
 void xpcw_empty_dict(xpc_writer *w);
 void xpcw_null(xpc_writer *w);
+void xpcw_data(xpc_writer *w, const void *data, size_t len);
 
 /* count is the number of elements that follow. */
 void xpcw_array_open(xpc_writer *w, uint32_t count, xpc_dict_token *token);
