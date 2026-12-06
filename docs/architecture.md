@@ -120,3 +120,9 @@ Two NSKeyedArchiver rules cost time and are now encoded: UID 0 always means
 `{"ObjectType":"passthrough","Value":X}` wrappers that must be unwrapped
 recursively. `c11-ios-ax` prints caption and platform identifier per focused
 element, matching a reference client's output.
+
+Element attributes come from `deviceElement:valueForAttribute:` with the
+focused element's `PlatformElementValue_v1` bytes wrapped as an
+`AXAuditElement_v1` archive and the attribute name wrapped as
+`AXAuditElementAttribute_v1`. `c11-ios-ax --json` prints caption, platform
+identifier, label, value and identifier per element.

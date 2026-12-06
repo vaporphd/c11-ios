@@ -109,15 +109,186 @@ static const char *find_string(const bpl_value *v, const char *key) {
     return found != NULL && found->kind == BPL_STRING ? found->string : NULL;
 }
 
-static void print_platform_id(const bpl_value *event) {
+static void format_platform_id(const bpl_value *event, char *out, size_t out_len) {
+    out[0] = 0;
     const bpl_value *value = find_value(event, "PlatformElementValue_v1", 0);
     if (value == NULL || value->kind != BPL_DATA) {
         return;
     }
-    printf(" platform=");
-    for (size_t i = 0; i < value->data_len; i++) {
-        printf("%02X", value->data[i]);
+    size_t used = 0;
+    for (size_t i = 0; i < value->data_len && used + 2 < out_len; i++) {
+        used += (size_t)snprintf(out + used, out_len - used, "%02X", value->data[i]);
     }
+}
+
+static void json_string(const char *s) {
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        switch (*p) {
+        case '"':
+            printf("\\\"");
+            break;
+        case '\\':
+            printf("\\\\");
+            break;
+        case '\n':
+            printf("\\n");
+            break;
+        case '\r':
+            printf("\\r");
+            break;
+        case '\t':
+            printf("\\t");
+            break;
+        default:
+            if (*p < 0x20) {
+                printf("\\u%04x", *p);
+            } else {
+                putchar(*p);
+            }
+        }
+    }
+    putchar('"');
+}
+
+static const char *extract_string(const bpl_value *v, int depth) {
+    if (v == NULL || depth > 8) {
+        return NULL;
+    }
+    v = unwrap(v);
+    if (v->kind == BPL_STRING) {
+        return v->string;
+    }
+    if (v->kind == BPL_DICT) {
+        const bpl_value *value = bpl_dict_get(v, "Value");
+        if (value != NULL) {
+            const char *found = extract_string(value, depth + 1);
+            if (found != NULL) {
+                return found;
+            }
+        }
+        for (size_t i = 0; i < v->pair_count; i++) {
+            const char *found = extract_string(v->values[i], depth + 1);
+            if (found != NULL) {
+                return found;
+            }
+        }
+    } else if (v->kind == BPL_ARRAY) {
+        for (size_t i = 0; i < v->item_count; i++) {
+            const char *found = extract_string(v->items[i], depth + 1);
+            if (found != NULL) {
+                return found;
+            }
+        }
+    }
+    return NULL;
+}
+
+static bpl_obj *serialized_element(const uint8_t *data, size_t len) {
+    char **outer_keys = calloc(2, sizeof(char *));
+    bpl_obj **outer_vals = calloc(2, sizeof(bpl_obj *));
+    char **inner_keys = calloc(2, sizeof(char *));
+    bpl_obj **inner_vals = calloc(2, sizeof(bpl_obj *));
+    char **field_keys = calloc(1, sizeof(char *));
+    bpl_obj **field_vals = calloc(1, sizeof(bpl_obj *));
+    char **wrap_keys = calloc(2, sizeof(char *));
+    bpl_obj **wrap_vals = calloc(2, sizeof(bpl_obj *));
+    if (!outer_keys || !outer_vals || !inner_keys || !inner_vals || !field_keys || !field_vals ||
+        !wrap_keys || !wrap_vals) {
+        return NULL;
+    }
+    wrap_keys[0] = strdup("ObjectType");
+    wrap_vals[0] = bpl_string("passthrough");
+    wrap_keys[1] = strdup("Value");
+    wrap_vals[1] = bpl_data(data, len);
+    field_keys[0] = strdup("PlatformElementValue_v1");
+    field_vals[0] = bpl_dict(wrap_keys, wrap_vals, 2);
+    inner_keys[0] = strdup("ObjectType");
+    inner_vals[0] = bpl_string("passthrough");
+    inner_keys[1] = strdup("Value");
+    inner_vals[1] = bpl_dict(field_keys, field_vals, 1);
+    outer_keys[0] = strdup("ObjectType");
+    outer_vals[0] = bpl_string("AXAuditElement_v1");
+    outer_keys[1] = strdup("Value");
+    outer_vals[1] = bpl_dict(inner_keys, inner_vals, 2);
+    return bpl_dict(outer_keys, outer_vals, 2);
+}
+
+static bpl_obj *serialized_attribute(const char *name) {
+    char **outer_keys = calloc(2, sizeof(char *));
+    bpl_obj **outer_vals = calloc(2, sizeof(bpl_obj *));
+    char **inner_keys = calloc(2, sizeof(char *));
+    bpl_obj **inner_vals = calloc(2, sizeof(bpl_obj *));
+    char **field_keys = calloc(1, sizeof(char *));
+    bpl_obj **field_vals = calloc(1, sizeof(bpl_obj *));
+    char **wrap_keys = calloc(2, sizeof(char *));
+    bpl_obj **wrap_vals = calloc(2, sizeof(bpl_obj *));
+    if (!outer_keys || !outer_vals || !inner_keys || !inner_vals || !field_keys || !field_vals ||
+        !wrap_keys || !wrap_vals) {
+        return NULL;
+    }
+    wrap_keys[0] = strdup("ObjectType");
+    wrap_vals[0] = bpl_string("passthrough");
+    wrap_keys[1] = strdup("Value");
+    wrap_vals[1] = bpl_string(name);
+    field_keys[0] = strdup("AttributeNameValue_v1");
+    field_vals[0] = bpl_dict(wrap_keys, wrap_vals, 2);
+    inner_keys[0] = strdup("ObjectType");
+    inner_vals[0] = bpl_string("passthrough");
+    inner_keys[1] = strdup("Value");
+    inner_vals[1] = bpl_dict(field_keys, field_vals, 1);
+    outer_keys[0] = strdup("ObjectType");
+    outer_vals[0] = bpl_string("AXAuditElementAttribute_v1");
+    outer_keys[1] = strdup("Value");
+    outer_vals[1] = bpl_dict(inner_keys, inner_vals, 2);
+    return bpl_dict(outer_keys, outer_vals, 2);
+}
+
+/* Reads one accessibility attribute of the focused element. */
+static const char *read_attribute(dtx_conn *dtx, const uint8_t *element, size_t element_len,
+                                  const char *name, char *out, size_t out_len, char *err,
+                                  size_t errlen) {
+    bpl_obj *element_obj = serialized_element(element, element_len);
+    bpl_obj *attribute_obj = serialized_attribute(name);
+    if (element_obj == NULL || attribute_obj == NULL) {
+        bpl_free(element_obj);
+        bpl_free(attribute_obj);
+        return NULL;
+    }
+    uint8_t buf_a[8192], buf_b[8192];
+    bpl_arch *arch = bpl_arch_new();
+    dtx_arg args[2];
+    size_t n = arch ? bpl_arch_encode(arch, element_obj, buf_a, sizeof(buf_a)) : 0;
+    bpl_arch_free(arch);
+    args[0].kind = DTX_ARG_BYTES;
+    args[0].bytes = buf_a;
+    args[0].bytes_len = n;
+    if (n == 0) {
+        bpl_free(element_obj);
+        bpl_free(attribute_obj);
+        return NULL;
+    }
+    arch = bpl_arch_new();
+    n = arch ? bpl_arch_encode(arch, attribute_obj, buf_b, sizeof(buf_b)) : 0;
+    bpl_arch_free(arch);
+    bpl_free(element_obj);
+    bpl_free(attribute_obj);
+    args[1].kind = DTX_ARG_BYTES;
+    args[1].bytes = buf_b;
+    args[1].bytes_len = n;
+    if (n == 0) {
+        return NULL;
+    }
+    bpl_value *reply = dtx_invoke(dtx, 0, "deviceElement:valueForAttribute:", args, 2, err, errlen);
+    if (reply == NULL) {
+        return NULL;
+    }
+    const char *text = extract_string(reply, 0);
+    if (text != NULL) {
+        snprintf(out, out_len, "%s", text);
+    }
+    bpl_value_free(reply);
+    return text != NULL ? out : NULL;
 }
 
 static void archive_arg(bpl_obj *plain, dtx_arg *arg, uint8_t *buf, size_t cap) {
@@ -135,7 +306,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s <udid> [moves]\n", argv[0]);
         return 2;
     }
-    int moves = argc > 2 ? atoi(argv[2]) : 100;
+    int moves = 100;
+    int json = 0;
+    int positional = 0;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) {
+            json = 1;
+        } else if (positional == 0) {
+            moves = atoi(argv[i]);
+            positional = 1;
+        }
+    }
     char err[512] = {0};
     tunnel_session session;
     if (tunnel_open(argv[1], &session, err, sizeof(err)) != 0) {
@@ -252,10 +433,41 @@ int main(int argc, char **argv) {
         if (caption == NULL || caption[0] == 0) {
             caption = find_string(event, "SpokenDescriptionValue_v1");
         }
-        printf("element %d: %s", move, caption ? caption : "(no caption)");
-        print_platform_id(event);
-        printf("\n");
+        char platform[256];
+        format_platform_id(event, platform, sizeof(platform));
+        static const char *attributes[] = {"Label", "Value", "Identifier"};
+        char texts[3][512] = {{0}};
         const bpl_value *pid_value = find_value(event, "PlatformElementValue_v1", 0);
+        if (pid_value != NULL && pid_value->kind == BPL_DATA) {
+            for (size_t a = 0; a < 3; a++) {
+                (void)read_attribute(dtx, pid_value->data, pid_value->data_len, attributes[a],
+                                     texts[a], sizeof(texts[a]), err, sizeof(err));
+            }
+        }
+        if (json) {
+            printf("{\"index\":%d,\"caption\":", move);
+            json_string(caption ? caption : "");
+            printf(",\"platform_identifier\":");
+            json_string(platform);
+            printf(",\"label\":");
+            json_string(texts[0]);
+            printf(",\"value\":");
+            json_string(texts[1]);
+            printf(",\"identifier\":");
+            json_string(texts[2]);
+            printf("}\n");
+        } else {
+            printf("element %d: %s", move, caption ? caption : "(no caption)");
+            if (platform[0]) {
+                printf(" platform=%s", platform);
+            }
+            for (size_t a = 0; a < 3; a++) {
+                if (texts[a][0]) {
+                    printf(" %s=%s", attributes[a], texts[a]);
+                }
+            }
+            printf("\n");
+        }
         if (pid_value != NULL && pid_value->kind == BPL_DATA) {
             char id[256] = {0};
             size_t limit = pid_value->data_len < 120 ? pid_value->data_len : 120;
@@ -270,7 +482,7 @@ int main(int argc, char **argv) {
                 }
             }
             if (seen) {
-                printf("loop detected after %zu elements\n", visited_count);
+                fprintf(stderr, "loop detected after %zu elements\n", visited_count);
                 bpl_value_free(event);
                 break;
             }

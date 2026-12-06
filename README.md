@@ -41,7 +41,7 @@ later option, not a current goal.
 ./build/c11-ios-launch <udid> <bundle>    # launch; --terminate for SIGKILL
 ./build/c11-ios-dtx <udid>                # Instruments DTX process list
 ./build/c11-ios-dtx <udid> <service> <selector>  # generic DTX probe
-./build/c11-ios-ax <udid> [moves]         # a11y focus walk (WDA-free UI tree)
+./build/c11-ios-ax <udid> [moves] [--json] # a11y focus walk + attributes
 ./build/c11-ios-apps <udid>               # installation_proxy list (lockdown)
 ./build/c11-ios-apps --install <udid> <path-on-device>
 ```

@@ -15,6 +15,8 @@ struct bpl_obj {
     uint64_t uid;
     bpl_obj *ref;
     char *string;
+    uint8_t *data;
+    size_t data_len;
     bpl_obj **items;
     size_t item_count;
     char **keys;
@@ -36,6 +38,22 @@ bpl_obj *bpl_string(const char *s) {
     }
     o->kind = BPL_STRING;
     o->string = strdup(s);
+    return o;
+}
+
+bpl_obj *bpl_data(const void *data, size_t len) {
+    bpl_obj *o = calloc(1, sizeof(*o));
+    if (o == NULL) {
+        return NULL;
+    }
+    o->kind = BPL_DATA;
+    o->data = malloc(len ? len : 1);
+    if (o->data == NULL) {
+        free(o);
+        return NULL;
+    }
+    memcpy(o->data, data, len);
+    o->data_len = len;
     return o;
 }
 
@@ -102,6 +120,7 @@ void bpl_free(bpl_obj *obj) {
     free(obj->keys);
     free(obj->values);
     free(obj->string);
+    free(obj->data);
     free(obj);
 }
 
@@ -226,6 +245,10 @@ static int encode_body(flat *f, bpl_obj *o, size_t ref_size) {
         encode_int(out, o->integer, n);
         break;
     }
+    case BPL_DATA:
+        encode_length(out, 0x40, o->data_len);
+        out_bytes(out, o->data, o->data_len);
+        break;
     case BPL_REF:
     case BPL_UID: {
         uint64_t v = o->kind == BPL_REF ? (o->ref ? o->ref->index : 0) : o->uid;
@@ -786,6 +809,8 @@ static bpl_obj *arch_scalar(bpl_arch *a, const bpl_obj *value) {
     bpl_obj *copy = NULL;
     if (value->kind == BPL_STRING) {
         copy = bpl_string(value->string);
+    } else if (value->kind == BPL_DATA) {
+        copy = bpl_data(value->data, value->data_len);
     } else if (value->kind == BPL_INT) {
         copy = bpl_int(value->integer);
     }
@@ -805,7 +830,8 @@ static bpl_obj *arch_add(bpl_arch *a, const bpl_obj *value, int depth) {
     if (value == NULL || depth > 32) {
         return NULL;
     }
-    if (value->kind == BPL_STRING || value->kind == BPL_INT || value->kind == BPL_BOOL) {
+    if (value->kind == BPL_STRING || value->kind == BPL_INT || value->kind == BPL_BOOL ||
+        value->kind == BPL_DATA) {
         return arch_scalar(a, value);
     }
     if (value->kind == BPL_ARRAY) {

@@ -20,6 +20,7 @@ typedef struct bpl_obj bpl_obj;
 
 bpl_obj *bpl_string(const char *s);
 bpl_obj *bpl_int(int64_t value);
+bpl_obj *bpl_data(const void *data, size_t len);
 bpl_obj *bpl_uid(uint64_t value);
 /* A reference to another object in the same tree; encoded as a UID whose
  * value is the object's assigned index. */
