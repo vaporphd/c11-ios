@@ -37,6 +37,8 @@ later option, not a current goal.
 ./build/c11-ios-rsd --native <udid>       # tunnel + RSD service table
 ./build/c11-ios-screenshot <udid> out.png # CoreDevice screen capture
 ./build/c11-ios-rotate <udid> left        # CoreDevice devicecontrol
+./build/c11-ios-processes <udid>          # CoreDevice appservice process list
+./build/c11-ios-launch <udid> <bundle>    # launch; --terminate for SIGKILL
 ./build/c11-ios-apps <udid>               # installation_proxy list (lockdown)
 ./build/c11-ios-apps --install <udid> <path-on-device>
 ```
