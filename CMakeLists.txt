@@ -8,6 +8,7 @@ set(CMAKE_C_EXTENSIONS ON)
 add_library(c11_ios STATIC
     src/api.c
     src/usbmuxd.c
+    src/lockdown.c
 )
 target_include_directories(c11_ios
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -20,7 +21,14 @@ target_link_libraries(c11_ios PUBLIC ${COREFOUNDATION_FRAMEWORK})
 add_executable(c11-ios-list tools/list.c)
 target_link_libraries(c11-ios-list PRIVATE c11_ios)
 
+add_executable(c11-ios-info tools/info.c)
+target_link_libraries(c11-ios-info PRIVATE c11_ios)
+
 enable_testing()
 add_executable(c11-ios-test tests/abi_test.c)
 target_link_libraries(c11-ios-test PRIVATE c11_ios)
 add_test(NAME abi COMMAND c11-ios-test)
+
+include(GNUInstallDirs)
+install(TARGETS c11_ios ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES include/c11_ios.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

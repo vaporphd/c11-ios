@@ -11,8 +11,8 @@ behaviour are the reference; the code here is written from scratch.
 
 | Milestone | Scope | State |
 |---|---|---|
-| M1 | usbmuxd framing, ListDevices, lockdown handshake, pairing/TLS, StartService, RSD handshake, userspace QUIC tunnel | in progress — ListDevices works |
-| M2 | DTX codec, accessibility tree | not started |
+| M1 | usbmuxd framing, ListDevices, userspace QUIC tunnel, lockdown/pairing/TLS, StartService, RSD handshake | in progress — ListDevices works; tunnel is the critical path (lockdown is refused over usbmuxd on iOS 17+) |
+| M1-diff | compare list/services with go-ios | list done |
 | M3 | instruments: screenshot, process control, syslog, crash reports | not started |
 | M4 | installationproxy, install/uninstall | not started |
 | M5 | device process: HID, RTP, HTTP Control API | not started |
@@ -42,3 +42,14 @@ later option, not a current goal.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Checks
+
+```sh
+make test                 # abi test
+make xcframework          # universal static library + header
+PATH="$HOME/go/bin:$PATH" ./scripts/diff-list.sh   # list matches go-ios
+```
+
+See [docs/architecture.md](docs/architecture.md) for the transport decision and
+the iOS 17+ lockdown/tunnel constraint.

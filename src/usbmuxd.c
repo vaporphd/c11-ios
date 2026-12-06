@@ -294,6 +294,17 @@ int usbmuxd_list_devices(device_info **out, size_t *count, char *err, size_t err
             .product_type = dict_string(p, "ProductType"),
             .ios_version = dict_string(p, "ProductVersion"),
         };
+        CFStringRef id_key = CFStringCreateWithCString(kCFAllocatorDefault, "DeviceID", kCFStringEncodingUTF8);
+        if (id_key) {
+            CFTypeRef idv = CFDictionaryGetValue(p, id_key);
+            CFRelease(id_key);
+            if (idv && CFGetTypeID(idv) == CFNumberGetTypeID()) {
+                int32_t v = 0;
+                if (CFNumberGetValue((CFNumberRef)idv, kCFNumberSInt32Type, &v)) {
+                    d.device_id = v;
+                }
+            }
+        }
         if (d.udid == NULL) {
             free(d.name);
             free(d.product_type);
@@ -336,4 +347,120 @@ void usbmuxd_free_devices(device_info *devices, size_t count) {
         free(devices[i].ios_version);
     }
     free(devices);
+}
+
+int usbmuxd_connect_service(int device_id, uint16_t port, int *out_fd, char *err, size_t errlen) {
+    *out_fd = -1;
+    int fd = dial_usbmuxd();
+    if (fd < 0) {
+        snprintf(err, errlen, "usbmuxd: cannot connect: %s", strerror(errno));
+        return C11_IOS_ERR_IO;
+    }
+
+    char body[2048];
+    int n = snprintf(body, sizeof(body),
+                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                     "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                     "<plist version=\"1.0\"><dict>\n"
+                     "<key>MessageType</key><string>Connect</string>\n"
+                     "<key>DeviceID</key><integer>%d</integer>\n"
+                     "<key>PortNumber</key><integer>%u</integer>\n"
+                     "<key>BundleID</key><string>dev.c11ios</string>\n"
+                     "<key>ProgName</key><string>c11-ios</string>\n"
+                     "<key>ClientVersionString</key><string>c11-ios 0.1.0</string>\n"
+                     "<key>kLibUSBMuxVersion</key><integer>3</integer>\n"
+                     "</dict></plist>",
+                     device_id,
+                     /* usbmuxd reads PortNumber in network byte order. */
+                     (unsigned)(((port & 0xffu) << 8) | (port >> 8)));
+    if (n <= 0 || (size_t)n >= sizeof(body)) {
+        close(fd);
+        snprintf(err, errlen, "usbmuxd: connect request too long");
+        return C11_IOS_ERR_IO;
+    }
+
+    uint8_t *frame = calloc(1, USBMUXD_HEADER_LEN + (size_t)n);
+    if (frame == NULL) {
+        close(fd);
+        snprintf(err, errlen, "usbmuxd: out of memory");
+        return C11_IOS_ERR_IO;
+    }
+    put_le32(frame + 0, (uint32_t)(USBMUXD_HEADER_LEN + (size_t)n));
+    put_le32(frame + 4, USBMUXD_PROTOCOL_VERSION);
+    put_le32(frame + 8, USBMUXD_TYPE_CONNECT);
+    put_le32(frame + 12, 1);
+    memcpy(frame + USBMUXD_HEADER_LEN, body, (size_t)n);
+
+    int rc = C11_IOS_OK;
+    if (write_all(fd, frame, USBMUXD_HEADER_LEN + (size_t)n) != 0) {
+        snprintf(err, errlen, "usbmuxd: write connect: %s", strerror(errno));
+        rc = C11_IOS_ERR_IO;
+        goto done;
+    }
+    free(frame);
+    frame = NULL;
+
+    uint8_t header[USBMUXD_HEADER_LEN];
+    if (read_all(fd, header, sizeof(header)) != 0) {
+        snprintf(err, errlen, "usbmuxd: read connect reply: %s", strerror(errno));
+        rc = C11_IOS_ERR_IO;
+        goto done;
+    }
+    uint32_t total = get_le32(header);
+    if (total < USBMUXD_HEADER_LEN || total > 1024 * 1024) {
+        snprintf(err, errlen, "usbmuxd: bad connect reply length %u", total);
+        rc = C11_IOS_ERR_PROTOCOL;
+        goto done;
+    }
+    size_t payload_len = total - USBMUXD_HEADER_LEN;
+    uint8_t *payload = malloc(payload_len ? payload_len : 1);
+    if (payload == NULL) {
+        snprintf(err, errlen, "usbmuxd: out of memory");
+        rc = C11_IOS_ERR_IO;
+        goto done;
+    }
+    if (read_all(fd, payload, payload_len) != 0) {
+        snprintf(err, errlen, "usbmuxd: read connect payload: %s", strerror(errno));
+        free(payload);
+        rc = C11_IOS_ERR_IO;
+        goto done;
+    }
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, payload, (CFIndex)payload_len);
+    free(payload);
+    CFPropertyListRef plist = data ? CFPropertyListCreateWithData(kCFAllocatorDefault, data, 0, NULL, NULL) : NULL;
+    if (data) {
+        CFRelease(data);
+    }
+    int result = -1;
+    if (plist && CFGetTypeID(plist) == CFDictionaryGetTypeID()) {
+        CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, "Number", kCFStringEncodingUTF8);
+        if (key) {
+            CFTypeRef v = CFDictionaryGetValue((CFDictionaryRef)plist, key);
+            CFRelease(key);
+            if (v && CFGetTypeID(v) == CFNumberGetTypeID()) {
+                int32_t num = -1;
+                if (CFNumberGetValue((CFNumberRef)v, kCFNumberSInt32Type, &num)) {
+                    result = num;
+                }
+            }
+        }
+    }
+    if (plist) {
+        CFRelease(plist);
+    }
+    if (result != 0) {
+        snprintf(err, errlen, "usbmuxd: connect refused (Number=%d)", result);
+        rc = C11_IOS_ERR_IO;
+        goto done;
+    }
+    *out_fd = fd;
+    fd = -1;
+
+done:
+    free(frame);
+    if (fd >= 0) {
+        close(fd);
+    }
+    return rc;
 }

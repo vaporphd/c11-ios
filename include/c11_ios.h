@@ -41,6 +41,7 @@ typedef struct {
     const char *name;
     const char *product_type;
     const char *ios_version;
+    int device_id;
 } c11_ios_device;
 
 typedef void (*c11_ios_devices_cb)(void *ctx, int status,
@@ -55,6 +56,13 @@ const char *c11_ios_last_error(c11_ios *ios);
 
 /* List devices attached to usbmuxd. The callback runs on the loop thread. */
 int c11_ios_list_devices(c11_ios *ios, c11_ios_devices_cb cb, void *ctx);
+
+/* A lockdown QueryType result. value is borrowed for the call. */
+typedef void (*c11_ios_value_cb)(void *ctx, int status, const char *value);
+
+/* Query a lockdown key (e.g. "ProductVersion") on one device. */
+int c11_ios_query_device(c11_ios *ios, const char *udid, const char *key,
+                         c11_ios_value_cb cb, void *ctx);
 
 /* Library version, e.g. "0.1.0". */
 const char *c11_ios_version(void);

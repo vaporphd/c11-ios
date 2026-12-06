@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "internal.h"
 
@@ -57,6 +58,7 @@ static void run_list(void *arg) {
         view[i].name = devices[i].name;
         view[i].product_type = devices[i].product_type;
         view[i].ios_version = devices[i].ios_version;
+        view[i].device_id = devices[i].device_id;
     }
 
     op->cb(op->ctx, C11_IOS_OK, view, count);
@@ -112,6 +114,86 @@ int c11_ios_list_devices(c11_ios *ios, c11_ios_devices_cb cb, void *ctx) {
     op->cb = cb;
     op->ctx = ctx;
     dispatch_async_f(ios->queue, op, run_list);
+    return C11_IOS_OK;
+}
+
+typedef struct {
+    c11_ios *ios;
+    char *udid;
+    char *key;
+    c11_ios_value_cb cb;
+    void *ctx;
+} query_op;
+
+static void run_query(void *arg) {
+    query_op *op = arg;
+    char err[512] = {0};
+    device_info *devices = NULL;
+    size_t count = 0;
+    int rc = usbmuxd_list_devices(&devices, &count, err, sizeof(err));
+    if (rc != C11_IOS_OK) {
+        set_error(op->ios, err);
+        op->cb(op->ctx, rc, NULL);
+        goto done;
+    }
+    int device_id = -1;
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(devices[i].udid, op->udid) == 0) {
+            device_id = devices[i].device_id;
+            break;
+        }
+    }
+    if (device_id < 0) {
+        set_error(op->ios, "device not found");
+        op->cb(op->ctx, C11_IOS_ERR_NOT_FOUND, NULL);
+        goto done;
+    }
+    int fd = -1;
+    rc = usbmuxd_connect_service(device_id, 62078, &fd, err, sizeof(err));
+    if (rc != C11_IOS_OK) {
+        set_error(op->ios, err);
+        op->cb(op->ctx, rc, NULL);
+        goto done;
+    }
+    char *value = NULL;
+    rc = lockdown_query(fd, op->key, &value, err, sizeof(err));
+    close(fd);
+    if (rc != C11_IOS_OK) {
+        set_error(op->ios, err);
+        op->cb(op->ctx, rc, NULL);
+        goto done;
+    }
+    op->cb(op->ctx, C11_IOS_OK, value);
+    free(value);
+
+done:
+    usbmuxd_free_devices(devices, count);
+    free(op->udid);
+    free(op->key);
+    free(op);
+}
+
+int c11_ios_query_device(c11_ios *ios, const char *udid, const char *key,
+                         c11_ios_value_cb cb, void *ctx) {
+    if (ios == NULL || udid == NULL || key == NULL || cb == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    query_op *op = calloc(1, sizeof(*op));
+    if (op == NULL) {
+        return C11_IOS_ERR_IO;
+    }
+    op->ios = ios;
+    op->udid = strdup(udid);
+    op->key = strdup(key);
+    op->cb = cb;
+    op->ctx = ctx;
+    if (op->udid == NULL || op->key == NULL) {
+        free(op->udid);
+        free(op->key);
+        free(op);
+        return C11_IOS_ERR_IO;
+    }
+    dispatch_async_f(ios->queue, op, run_query);
     return C11_IOS_OK;
 }
 

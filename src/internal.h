@@ -32,11 +32,17 @@ typedef struct {
     char *name;
     char *product_type;
     char *ios_version;
+    int device_id;
 } device_info;
 
 /* usbmuxd client (src/usbmuxd.c). */
 int usbmuxd_list_devices(device_info **out, size_t *count, char *err, size_t errlen);
 void usbmuxd_free_devices(device_info *devices, size_t count);
+/* usbmuxd_connect_service opens a TCP service on the device (lockdown 62078). */
+int usbmuxd_connect_service(int device_id, uint16_t port, int *out_fd, char *err, size_t errlen);
+
+/* lockdown client (src/lockdown.c): 4-byte big-endian length + plist. */
+int lockdown_query(int fd, const char *key, char **out, char *err, size_t errlen);
 
 
 #endif /* C11_IOS_INTERNAL_H */
