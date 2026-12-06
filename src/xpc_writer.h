@@ -40,6 +40,11 @@ void xpcw_uint64(xpc_writer *w, uint64_t value);
 void xpcw_int64(xpc_writer *w, int64_t value);
 void xpcw_bool(xpc_writer *w, int value);
 void xpcw_empty_dict(xpc_writer *w);
+void xpcw_null(xpc_writer *w);
+
+/* count is the number of elements that follow. */
+void xpcw_array_open(xpc_writer *w, uint32_t count, xpc_dict_token *token);
+void xpcw_array_close(xpc_writer *w, xpc_dict_token token);
 
 /* count must be the number of pairs that follow. */
 void xpcw_dict_open(xpc_writer *w, uint32_t count, xpc_dict_token *token);

@@ -19,7 +19,7 @@
 #include "xpc_writer.h"
 
 #define RSD_READ_TIMEOUT_SEC 5
-#define RSD_MAX_MESSAGE (4 * 1024 * 1024)
+#define RSD_MAX_MESSAGE (32 * 1024 * 1024)
 
 static void copy_name(char *dst, size_t dstlen, const char *src) {
     if (src == NULL) {
@@ -235,6 +235,9 @@ int rsd_connection_open(int fd, const uint8_t uuid[16], char *err, size_t errlen
 
 int rsd_request(int fd, const uint8_t *frame, size_t frame_len, xpc_message *reply, char *err,
                 size_t errlen) {
+    /* Service replies can take a while (a screenshot is a full PNG). */
+    struct timeval tv = {.tv_sec = 30, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     if (h2_write_frame(fd, H2_TYPE_DATA, 0, RSD_ROOT_STREAM, frame, (uint32_t)frame_len) != 0) {
         snprintf(err, errlen, "rsd: send request: %s", strerror(errno));
         return -1;
@@ -278,6 +281,10 @@ int rsd_request(int fd, const uint8_t *frame, size_t frame_len, xpc_message *rep
             snprintf(err, errlen, "rsd: device reset the stream (code %u)", code);
             break;
         }
+        if (getenv("C11_RSD_DEBUG")) {
+            fprintf(stderr, "rsd: reply frame type=%u flags=0x%02x stream=%u len=%u\n", frame.type,
+                    frame.flags, frame.stream_id, frame.length);
+        }
         if (frame.type != H2_TYPE_DATA || frame.length == 0) {
             continue;
         }
@@ -287,6 +294,17 @@ int rsd_request(int fd, const uint8_t *frame, size_t frame_len, xpc_message *rep
         }
         memcpy(message + used, frame.payload, frame.length);
         used += frame.length;
+        /* Return the credits so the device can keep sending the reply. */
+        {
+            uint32_t inc = frame.length;
+            uint8_t credit[4] = {(uint8_t)(inc >> 24), (uint8_t)(inc >> 16), (uint8_t)(inc >> 8),
+                                 (uint8_t)inc};
+            (void)h2_write_frame(fd, H2_TYPE_WINDOW_UPDATE, 0, 0, credit, sizeof(credit));
+            if (frame.stream_id != 0) {
+                (void)h2_write_frame(fd, H2_TYPE_WINDOW_UPDATE, 0, frame.stream_id, credit,
+                                     sizeof(credit));
+            }
+        }
 
         xpc_message msg;
         if (xpc_decode_message(message, used, &msg, err, errlen) == 0) {
@@ -298,6 +316,9 @@ int rsd_request(int fd, const uint8_t *frame, size_t frame_len, xpc_message *rep
             *reply = msg;
             rc = 0;
             break;
+        }
+        if (getenv("C11_RSD_DEBUG")) {
+            fprintf(stderr, "rsd: decode needs more (used=%zu): %s\n", used, err);
         }
         /* The message may span DATA frames; keep reading. */
     }
