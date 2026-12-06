@@ -19,6 +19,7 @@
 #define AFC_OP_GET_FILE_INFO 0xa
 #define AFC_OP_FILE_OPEN 0xd
 #define AFC_OP_FILE_READ 0xf
+#define AFC_OP_FILE_READ_OFFSET 0x27
 #define AFC_OP_FILE_WRITE 0x10
 #define AFC_OP_FILE_WRITE_OFFSET 0x28
 #define AFC_OP_FILE_CLOSE 0x14
@@ -75,28 +76,28 @@ static int conn_send(afc_conn *c, uint64_t op, const void *payload, uint64_t len
  * packet holds only the 8-byte handle, the data follows it in the stream. */
 static int conn_send_write(afc_conn *c, uint64_t handle, uint64_t offset, const void *data,
                            size_t len, char *err, size_t errlen) {
+    (void)offset;
     uint8_t header[40];
     memcpy(header, "CFA6LPAA", 8);
     put_le64(header + 8, len + 40 + 8);
-    put_le64(header + 16, 40 + 16);
+    put_le64(header + 16, 40 + 8);
     put_le64(header + 24, ++c->pkt);
     put_le64(header + 32, AFC_OP_FILE_WRITE_OFFSET);
-    uint8_t *packet = malloc(sizeof(header) + 16 + len);
+    uint8_t *packet = malloc(sizeof(header) + 8 + len);
     if (packet == NULL) {
         snprintf(err, errlen, "afc: out of memory");
         return -1;
     }
     memcpy(packet, header, sizeof(header));
     put_le64(packet + sizeof(header), handle);
-    put_le64(packet + sizeof(header) + 8, offset);
     if (len > 0) {
-        memcpy(packet + sizeof(header) + 16, data, len);
+        memcpy(packet + sizeof(header) + 8, data, len);
     }
     int rc;
     if (c->session != NULL) {
-        rc = tls_raw_write(c->session, packet, sizeof(header) + 16 + len, err, errlen);
+        rc = tls_raw_write(c->session, packet, sizeof(header) + 8 + len, err, errlen);
     } else {
-        rc = write(c->fd, packet, sizeof(header) + 16 + len) == (ssize_t)(sizeof(header) + 16 + len)
+        rc = write(c->fd, packet, sizeof(header) + 8 + len) == (ssize_t)(sizeof(header) + 8 + len)
                  ? 0
                  : -1;
         if (rc != 0) {
@@ -126,6 +127,11 @@ static int conn_recv(afc_conn *c, uint64_t *op, char **payload, uint64_t *len, c
         }
     }
     if (memcmp(header, "CFA6LPAA", 8) != 0) {
+        if (getenv("C11_AFC_DEBUG")) {
+            fprintf(stderr, "afc: header bytes: ");
+            for (int i = 0; i < 24; i++) fprintf(stderr, "%02x", header[i]);
+            fprintf(stderr, "\n");
+        }
         snprintf(err, errlen, "afc: bad magic");
         return -1;
     }
@@ -363,10 +369,11 @@ int afc_get(const char *udid, const char *remote_path, char **out, size_t *out_l
     if (afc_open(&c, remote_path, AFC_MODE_RDONLY, &handle, err, errlen) != 0) {
         goto done;
     }
-    uint8_t payload[16];
+    uint8_t payload[24];
     put_le64(payload, handle);
     put_le64(payload + 8, 1 << 20);
-    if (conn_send(&c, AFC_OP_FILE_READ, payload, sizeof(payload), err, errlen) != 0) {
+    put_le64(payload + 16, 0);
+    if (conn_send(&c, AFC_OP_FILE_READ_OFFSET, payload, sizeof(payload), err, errlen) != 0) {
         afc_close(&c, handle);
         goto done;
     }

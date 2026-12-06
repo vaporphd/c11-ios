@@ -207,6 +207,13 @@ int service_open(const char *udid, const char *service_name, void **session, int
         pair_record_free(&pr);
         return -1;
     }
+    if (getenv("C11_AFC_DEBUG")) {
+        fprintf(stderr, "service %s port=%u ssl=%d\n", service_name, service_port, service_ssl);
+    }
+    if (getenv("C11_AFC_DEBUG")) {
+        fprintf(stderr, "service %s port=%u ssl=%d\n", service_name, service_port,
+                service_ssl ? 1 : 0);
+    }
     int sfd = -1;
     if (usbmuxd_connect_service(device_id, (uint16_t)service_port, &sfd, err, errlen) != C11_IOS_OK) {
         pair_record_free(&pr);
