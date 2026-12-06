@@ -18,6 +18,13 @@ static void noop_devices(void *ctx, int status, const c11_ios_device *devices, s
     (void)count;
 }
 
+static void noop_ax(void *ctx, int status, const c11_ios_ax_element *elements, size_t count) {
+    (void)ctx;
+    (void)status;
+    (void)elements;
+    (void)count;
+}
+
 static void on_missing(void *ctx, int status, const char *value) {
     int *seen = ctx;
     *seen = status;
@@ -33,6 +40,8 @@ int main(void) {
     /* Invalid arguments are rejected synchronously. */
     assert(c11_ios_list_devices(ios, NULL, NULL) == C11_IOS_ERR_INVALID);
     assert(c11_ios_query_device(ios, NULL, "ProductVersion", on_missing, NULL) == C11_IOS_ERR_INVALID);
+    assert(c11_ios_ax_tree(ios, NULL, 10, noop_ax, NULL) == C11_IOS_ERR_INVALID);
+    assert(c11_ios_ax_tree(ios, "no-such-device", 10, NULL, NULL) == C11_IOS_ERR_INVALID);
 
     /* An unknown device reports through the callback on the loop thread. */
     int seen = 12345;

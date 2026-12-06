@@ -21,6 +21,7 @@ add_library(c11_ios STATIC
     src/coredevice.c
     src/bplist.c
     src/dtx.c
+    src/ax.c
 )
 target_include_directories(c11_ios
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include

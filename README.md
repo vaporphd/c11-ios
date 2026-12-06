@@ -53,6 +53,8 @@ later option, not a current goal.
   loop thread. Do not block in a callback, do not destroy the handle from one.
 - Strings handed to callbacks are borrowed and valid only for the call.
 - Errors are negative codes plus `c11_ios_last_error`.
+- `c11_ios_ax_tree` walks the accessibility tree (DTX, no WDA) and hands each
+  element to the callback on the loop thread; strings are borrowed.
 
 ## License
 

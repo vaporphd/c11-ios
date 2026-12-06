@@ -64,6 +64,26 @@ typedef void (*c11_ios_value_cb)(void *ctx, int status, const char *value);
 int c11_ios_query_device(c11_ios *ios, const char *udid, const char *key,
                          c11_ios_value_cb cb, void *ctx);
 
+/* One accessibility element. Strings and platform_id are borrowed for the
+ * duration of the callback. */
+typedef struct {
+    const char *caption;
+    const char *label;
+    const char *value;
+    const char *identifier;
+    const uint8_t *platform_id;
+    size_t platform_id_len;
+} c11_ios_ax_element;
+
+typedef void (*c11_ios_ax_cb)(void *ctx, int status, const c11_ios_ax_element *elements,
+                              size_t count);
+
+/* Walk the device's accessibility tree through the DTX core, without WDA.
+ * max_elements bounds the walk (0 means the default). The callback runs on the
+ * loop thread. */
+int c11_ios_ax_tree(c11_ios *ios, const char *udid, size_t max_elements, c11_ios_ax_cb cb,
+                    void *ctx);
+
 /* Library version, e.g. "0.1.0". */
 const char *c11_ios_version(void);
 

@@ -10,6 +10,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "ax.h"
 #include "internal.h"
 
 struct c11_ios {
@@ -180,6 +181,72 @@ done:
     free(op->udid);
     free(op->key);
     free(op);
+}
+
+typedef struct {
+    c11_ios *ios;
+    char *udid;
+    size_t max_elements;
+    c11_ios_ax_cb cb;
+    void *ctx;
+} ax_op;
+
+static void run_ax(void *arg) {
+    ax_op *op = arg;
+    char err[512] = {0};
+    ax_tree tree;
+    int rc = ax_walk(op->udid, op->max_elements, &tree, err, sizeof(err));
+    if (rc != 0) {
+        set_error(op->ios, err);
+        op->cb(op->ctx, C11_IOS_ERR_IO, NULL, 0);
+        free(op->udid);
+        free(op);
+        return;
+    }
+    c11_ios_ax_element *view = calloc(tree.count ? tree.count : 1, sizeof(*view));
+    if (view == NULL) {
+        ax_tree_free(&tree);
+        set_error(op->ios, "out of memory");
+        op->cb(op->ctx, C11_IOS_ERR_IO, NULL, 0);
+        free(op->udid);
+        free(op);
+        return;
+    }
+    for (size_t i = 0; i < tree.count; i++) {
+        view[i].caption = tree.items[i].caption;
+        view[i].label = tree.items[i].label;
+        view[i].value = tree.items[i].value;
+        view[i].identifier = tree.items[i].identifier;
+        view[i].platform_id = tree.items[i].platform_id;
+        view[i].platform_id_len = tree.items[i].platform_id_len;
+    }
+    op->cb(op->ctx, C11_IOS_OK, view, tree.count);
+    free(view);
+    ax_tree_free(&tree);
+    free(op->udid);
+    free(op);
+}
+
+int c11_ios_ax_tree(c11_ios *ios, const char *udid, size_t max_elements, c11_ios_ax_cb cb,
+                    void *ctx) {
+    if (ios == NULL || udid == NULL || cb == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    ax_op *op = calloc(1, sizeof(*op));
+    if (op == NULL) {
+        return C11_IOS_ERR_IO;
+    }
+    op->udid = strdup(udid);
+    if (op->udid == NULL) {
+        free(op);
+        return C11_IOS_ERR_IO;
+    }
+    op->ios = ios;
+    op->max_elements = max_elements ? max_elements : 100;
+    op->cb = cb;
+    op->ctx = ctx;
+    dispatch_async_f(ios->queue, op, run_ax);
+    return C11_IOS_OK;
 }
 
 int c11_ios_query_device(c11_ios *ios, const char *udid, const char *key,
