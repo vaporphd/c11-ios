@@ -32,6 +32,14 @@ typedef struct {
 /* rsd_handshake_from_fd speaks HTTP/2 on an already connected socket. */
 int rsd_handshake_from_fd(int fd, rsd_handshake *out, char *err, size_t errlen);
 
+/* Same, presenting a specific handshake UUID (needed on remoted's tunnel). */
+int rsd_handshake_from_fd_uuid(int fd, const uint8_t uuid[16], rsd_handshake *out, char *err,
+                               size_t errlen);
+
+/* Host id (uuid3 of the hostname) and the UUID the host remoted presents. */
+int rsd_default_uuid(uint8_t out[16]);
+int rsd_remoted_uuid(uint8_t out[16]);
+
 /* rsd_service_port returns 0 when the service is absent. */
 uint32_t rsd_service_port(const rsd_handshake *h, const char *name);
 

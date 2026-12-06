@@ -11,16 +11,18 @@ add_library(c11_ios STATIC
     src/lockdown.c
     src/h2.c
     src/xpc.c
+    src/xpc_writer.c
     src/rsd.c
     src/tls_lockdown.c
     src/apps.c
     src/afc.c
+    src/remotepairing.c
 )
 target_include_directories(c11_ios
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_compile_options(c11_ios PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(c11_ios PRIVATE -Wall -Wextra -Wpedantic -fblocks)
 find_library(COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
 find_library(SECURITY_FRAMEWORK Security REQUIRED)
 target_link_libraries(c11_ios PUBLIC ${COREFOUNDATION_FRAMEWORK} ${SECURITY_FRAMEWORK})
@@ -45,6 +47,10 @@ target_link_libraries(c11-ios-discover PRIVATE c11_ios)
 
 add_executable(c11-ios-rsd-probe tools/rsd_probe.c)
 
+add_executable(c11-ios-rsd tools/rsd.c)
+target_include_directories(c11-ios-rsd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-rsd PRIVATE c11_ios)
+
 add_executable(c11-ios-h2-test tests/h2_test.c src/h2.c)
 target_include_directories(c11-ios-h2-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(c11-ios-h2-test PRIVATE c11_ios)
@@ -54,7 +60,11 @@ add_executable(c11-ios-xpc-test tests/xpc_test.c src/xpc.c)
 target_include_directories(c11-ios-xpc-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME xpc COMMAND c11-ios-xpc-test)
 
-add_executable(c11-ios-rsd-test tests/rsd_test.c src/rsd.c src/h2.c src/xpc.c)
+add_executable(c11-ios-xpc-writer-test tests/xpc_writer_test.c src/xpc_writer.c)
+target_include_directories(c11-ios-xpc-writer-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_test(NAME xpc-writer COMMAND c11-ios-xpc-writer-test)
+
+add_executable(c11-ios-rsd-test tests/rsd_test.c src/rsd.c src/h2.c src/xpc.c src/xpc_writer.c)
 target_include_directories(c11-ios-rsd-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME rsd COMMAND c11-ios-rsd-test)
 
