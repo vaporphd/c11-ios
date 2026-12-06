@@ -67,3 +67,24 @@ decimal string, not a `uint64`.
 Install is `installation_proxy` `Install` with `ClientOptions` empty and a
 top-level `PackagePath` pointing at a complete file staged with AFC. Partial or
 zero-byte uploads surface as `MissingPackagePath`.
+
+## Live RSD (2026-12-06)
+
+On macOS the iOS 17+ tunnel is available without root through
+`com.apple.CoreDevice.remotepairingd`: a small XPC conversation
+(`BrowseRequest`, `InitiatePairingCommand`, `CreateAssertionCommand`) returns
+the tunnel IP and an assertion that keeps it alive. `remoted` owns the RSD
+listener, so the port is discovered from its established TCP connection
+(`nettop`), not fixed.
+
+The HTTP/2 init must match devicectl exactly: SETTINGS (max streams 100,
+initial window 16 MiB), a connection WINDOW_UPDATE, HEADERS on streams 1 and 3
+with **END_HEADERS = 0x4**, the empty request, the term frame, and the
+INIT_HANDSHAKE frame. The RSD peer info only arrives after the client sends its
+`Handshake` dictionary. Connections on remoted's tunnel must present remoted's
+UUID (`remotectl dumpstate`), otherwise iOS tears down the advertised services.
+
+Service channels reuse the same init. Requests need
+`WANTING_REPLY = 0x10000`; without it the device answers
+`RST_STREAM(STREAM_CLOSED)`. Streaming replies stop at a 64 KiB window unless
+the client returns credits with per-frame WINDOW_UPDATEs.

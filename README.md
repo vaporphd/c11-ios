@@ -11,9 +11,9 @@ behaviour are the reference; the code here is written from scratch.
 
 | Milestone | Scope | State |
 |---|---|---|
-| M1 | usbmuxd framing, ListDevices, RSD handshake (HTTP/2 + XPC), userspace QUIC tunnel, lockdown/pairing/TLS | in progress — ListDevices and the RSD handshake work against a mock; live RSD is blocked by the relay interface (see docs/tunnel-design.md) |
+| M1 | usbmuxd framing, ListDevices, RSD handshake (HTTP/2 + XPC), tunnel, lockdown/pairing/TLS | done live — the native tunnel comes from `remotepairingd`, the RSD handshake yields 85 services; the QUIC userspace tunnel remains optional (docs/tunnel-design.md) |
 | M1-diff | compare list/services with go-ios | list done |
-| M3 | instruments: screenshot, process control, syslog, crash reports | not started |
+| M3 | CoreDevice services, instruments, AX | screen capture works live; DTX/AX next |
 | M4 | installationproxy, install/uninstall | list, uninstall, AFC read/write (87 KB IPA round trip) and Install all work live |
 | M5 | device process: HID, RTP, HTTP Control API | not started |
 | M6 | WebRTC publisher (libwebrtc) | not started |
@@ -31,6 +31,16 @@ macOS only for now. Transport uses Apple frameworks (CoreFoundation for plist
 parsing). The open stack (OpenSSL/nghttp2/ngtcp2 or quiche) is a documented
 later option, not a current goal.
 
+## Tools
+
+```sh
+./build/c11-ios-rsd --native <udid>       # tunnel + RSD service table
+./build/c11-ios-screenshot <udid> out.png # CoreDevice screen capture
+./build/c11-ios-rotate <udid> left        # CoreDevice devicecontrol
+./build/c11-ios-apps <udid>               # installation_proxy list (lockdown)
+./build/c11-ios-apps --install <udid> <path-on-device>
+```
+
 ## ABI
 
 - Opaque `c11_ios *`, created with `c11_ios_create`.
@@ -46,7 +56,7 @@ MIT. See [LICENSE](LICENSE).
 ## Checks
 
 ```sh
-make test                 # abi, h2, xpc, rsd tests
+make test                 # abi, h2, xpc, xpc-writer, rsd tests
 make xcframework          # universal static library + header
 PATH="$HOME/go/bin:$PATH" ./scripts/diff-list.sh   # list matches go-ios
 ```
