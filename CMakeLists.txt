@@ -9,6 +9,7 @@ add_library(c11_ios STATIC
     src/api.c
     src/usbmuxd.c
     src/lockdown.c
+    src/h2.c
 )
 target_include_directories(c11_ios
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -37,3 +38,8 @@ add_executable(c11-ios-discover tools/discover.c)
 target_link_libraries(c11-ios-discover PRIVATE c11_ios)
 
 add_executable(c11-ios-rsd-probe tools/rsd_probe.c)
+
+add_executable(c11-ios-h2-test tests/h2_test.c src/h2.c)
+target_include_directories(c11-ios-h2-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-h2-test PRIVATE c11_ios)
+add_test(NAME h2 COMMAND c11-ios-h2-test)
