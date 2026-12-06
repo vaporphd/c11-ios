@@ -945,6 +945,65 @@ size_t bpl_arch_encode(bpl_arch *arch, const bpl_obj *root, uint8_t *out, size_t
     return n;
 }
 
+size_t bpl_arch_put(bpl_arch *arch, bpl_obj *obj) { return arch_push(arch, obj); }
+
+size_t bpl_arch_class(bpl_arch *arch, const char *classname) {
+    char **keys = calloc(2, sizeof(char *));
+    bpl_obj **values = calloc(2, sizeof(bpl_obj *));
+    bpl_obj **classes = calloc(2, sizeof(bpl_obj *));
+    if (!keys || !values || !classes) {
+        free(keys);
+        free(values);
+        free(classes);
+        return (size_t)-1;
+    }
+    classes[0] = bpl_string(classname);
+    classes[1] = bpl_string("NSObject");
+    keys[0] = strdup("$classname");
+    values[0] = bpl_string(classname);
+    keys[1] = strdup("$classes");
+    values[1] = bpl_array(classes, 2);
+    return arch_push(arch, bpl_dict(keys, values, 2));
+}
+
+size_t bpl_arch_encode_root(bpl_arch *arch, size_t root_index, uint8_t *out, size_t cap) {
+    if (root_index >= arch->count) {
+        return 0;
+    }
+    bpl_obj *objects = bpl_array(arch->objects, arch->count);
+    char **top_keys = calloc(1, sizeof(char *));
+    bpl_obj **top_vals = calloc(1, sizeof(bpl_obj *));
+    if (objects == NULL || !top_keys || !top_vals) {
+        return 0;
+    }
+    top_keys[0] = strdup("root");
+    top_vals[0] = bpl_uid(root_index);
+    bpl_obj *top = bpl_dict(top_keys, top_vals, 1);
+    char **keys = calloc(4, sizeof(char *));
+    bpl_obj **vals = calloc(4, sizeof(bpl_obj *));
+    if (!keys || !vals) {
+        return 0;
+    }
+    keys[0] = strdup("$archiver");
+    vals[0] = bpl_string("NSKeyedArchiver");
+    keys[1] = strdup("$objects");
+    vals[1] = objects;
+    keys[2] = strdup("$top");
+    vals[2] = top;
+    keys[3] = strdup("$version");
+    vals[3] = bpl_int(100000);
+    bpl_obj *archive = bpl_dict(keys, vals, 4);
+    if (archive == NULL) {
+        return 0;
+    }
+    arch->objects = NULL;
+    arch->count = 0;
+    arch->cap = 0;
+    size_t n = bpl_encode(archive, out, cap);
+    bpl_free(archive);
+    return n;
+}
+
 void bpl_arch_free(bpl_arch *arch) {
     if (arch == NULL) {
         return;

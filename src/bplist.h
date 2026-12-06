@@ -81,6 +81,14 @@ typedef struct bpl_arch bpl_arch;
 bpl_arch *bpl_arch_new(void);
 /* Returns the encoded archive or 0. root is a plain value tree. */
 size_t bpl_arch_encode(bpl_arch *arch, const bpl_obj *root, uint8_t *out, size_t cap);
+
+/* Low-level builder for archives with custom classes (AXP): append an object
+ * and get its $objects index, add a class meta object, and encode by root
+ * index. References are bpl_uid(index) values. */
+size_t bpl_arch_put(bpl_arch *arch, bpl_obj *obj);
+size_t bpl_arch_class(bpl_arch *arch, const char *classname);
+size_t bpl_arch_encode_root(bpl_arch *arch, size_t root_index, uint8_t *out, size_t cap);
+
 void bpl_arch_free(bpl_arch *arch);
 
 /* Interprets an NSKeyedArchiver archive and returns a plain value tree

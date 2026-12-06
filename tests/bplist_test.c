@@ -111,6 +111,34 @@ int main(void) {
     bpl_value_free(roundtrip);
     bpl_value_free(archive);
 
+    /* Custom classes with explicit UIDs, as AXP requests need. */
+    {
+        bpl_arch *custom = bpl_arch_new();
+        CHECK(custom != NULL);
+        size_t cls = bpl_arch_class(custom, "AXPTranslatorRequest");
+        CHECK(cls != (size_t)-1);
+        char **ck = calloc(2, sizeof(char *));
+        bpl_obj **cv = calloc(2, sizeof(bpl_obj *));
+        ck[0] = strdup("$class");
+        cv[0] = bpl_uid(cls);
+        ck[1] = strdup("requestType");
+        cv[1] = bpl_int(4);
+        size_t root = bpl_arch_put(custom, bpl_dict(ck, cv, 2));
+        CHECK(root != (size_t)-1);
+        n = bpl_arch_encode_root(custom, root, buf, sizeof(buf));
+        CHECK(n > 0);
+        bpl_arch_free(custom);
+        bpl_value *arc = bpl_decode(buf, n);
+        CHECK(arc != NULL);
+        const bpl_value *objects = bpl_dict_get(arc, "$objects");
+        CHECK(objects != NULL && objects->kind == BPL_ARRAY);
+        CHECK(cls < objects->item_count && root < objects->item_count);
+        const bpl_value *meta = objects->items[cls];
+        CHECK(meta != NULL && meta->kind == BPL_DICT);
+        CHECK(strcmp(bpl_dict_get(meta, "$classname")->string, "AXPTranslatorRequest") == 0);
+        bpl_value_free(arc);
+    }
+
     /* Truncated input must fail, not read past the buffer. */
     CHECK(bpl_decode(buf, 10) == NULL);
 
