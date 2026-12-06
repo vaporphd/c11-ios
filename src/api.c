@@ -155,8 +155,17 @@ static void run_query(void *arg) {
         op->cb(op->ctx, rc, NULL);
         goto done;
     }
+    pair_record pr;
     char *value = NULL;
-    rc = lockdown_query(fd, op->key, &value, err, sizeof(err));
+    rc = usbmuxd_read_pair_record(op->udid, &pr, err, sizeof(err));
+    if (rc != C11_IOS_OK) {
+        close(fd);
+        set_error(op->ios, err);
+        op->cb(op->ctx, rc, NULL);
+        goto done;
+    }
+    rc = lockdown_tls_query(fd, &pr, op->key, &value, err, sizeof(err));
+    pair_record_free(&pr);
     close(fd);
     if (rc != C11_IOS_OK) {
         set_error(op->ios, err);

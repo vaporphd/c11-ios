@@ -24,6 +24,9 @@ enum {
     USBMUXD_TYPE_DEVICE_ATTACHED = 6,
     USBMUXD_TYPE_DEVICE_DETACHED = 7,
     USBMUXD_TYPE_LIST_DEVICES = 8,
+    /* usbmuxd dispatches on the plist MessageType; the header request field is
+     * 8 for every plist request (Connect and ReadPairRecord included). */
+    USBMUXD_TYPE_REQUEST = 8,
     USBMUXD_TYPE_READ_BUID = 9,
 };
 
@@ -41,8 +44,24 @@ void usbmuxd_free_devices(device_info *devices, size_t count);
 /* usbmuxd_connect_service opens a TCP service on the device (lockdown 62078). */
 int usbmuxd_connect_service(int device_id, uint16_t port, int *out_fd, char *err, size_t errlen);
 
+typedef struct {
+    char *host_id;
+    char *system_buid;
+    char *host_cert_pem;
+    char *host_key_pem;
+    char *root_cert_pem;
+} pair_record;
+
+/* usbmuxd_read_pair_record fetches the stored pairing record for a device. */
+int usbmuxd_read_pair_record(const char *udid, pair_record *out, char *err, size_t errlen);
+void pair_record_free(pair_record *pr);
+
 /* lockdown client (src/lockdown.c): 4-byte big-endian length + plist. */
 int lockdown_query(int fd, const char *key, char **out, char *err, size_t errlen);
+
+/* TLS lockdown session over an already connected lockdown socket. */
+int lockdown_tls_query(int fd, const pair_record *pr, const char *key, char **out,
+                       char *err, size_t errlen);
 
 
 #endif /* C11_IOS_INTERNAL_H */

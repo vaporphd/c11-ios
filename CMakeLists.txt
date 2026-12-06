@@ -12,6 +12,7 @@ add_library(c11_ios STATIC
     src/h2.c
     src/xpc.c
     src/rsd.c
+    src/tls_lockdown.c
 )
 target_include_directories(c11_ios
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -19,7 +20,8 @@ target_include_directories(c11_ios
 )
 target_compile_options(c11_ios PRIVATE -Wall -Wextra -Wpedantic)
 find_library(COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
-target_link_libraries(c11_ios PUBLIC ${COREFOUNDATION_FRAMEWORK})
+find_library(SECURITY_FRAMEWORK Security REQUIRED)
+target_link_libraries(c11_ios PUBLIC ${COREFOUNDATION_FRAMEWORK} ${SECURITY_FRAMEWORK})
 
 add_executable(c11-ios-list tools/list.c)
 target_link_libraries(c11-ios-list PRIVATE c11_ios)

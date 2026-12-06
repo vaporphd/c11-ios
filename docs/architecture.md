@@ -11,17 +11,26 @@ nghttp2 for HTTP/2, ngtcp2 or quiche for QUIC. That buys Linux support at the
 cost of four dependencies and their build systems. Revisit only if the stand
 must run off macOS.
 
-## Found on 2026-12-06: lockdown over usbmuxd is refused on iOS 17+
+## Correction (2026-12-06): lockdown works over usbmuxd, the framing was wrong
 
-`usbmuxd` accepts a `Connect` to port 62078 and answers `Number=1` (observed
-with both this client and a raw Python plist client, while `go-ios info`
-works). go-ios reaches lockdown through the RSD tunnel on iOS 17+, so the same
-is true here: **the userspace QUIC tunnel is the prerequisite for lockdown,
-DTX and instruments**, not the other way round.
+The earlier `Number=1` on `Connect` was our bug, not a device restriction:
 
-Consequence for the plan: milestone M1c (QUIC tunnel) comes before M1b
-(lockdown/pairing/TLS). Until M1c lands, the only device operation available
-without go-ios is `ListDevices`.
+1. usbmuxd dispatches on the plist `MessageType`; the header request field must
+   be **8** for every plist request, including `Connect` and `ReadPairRecord`
+   (we sent the classic value 2).
+2. Lockdown **starts in plaintext**: connect to port 62078, send `StartSession`
+   (with `HostID`/`SystemBUID` from the pair record), read the reply, and only
+   then, when `EnableSessionSSL` is true, run TLS on the same socket.
+3. TLS identity comes from the pair record: `HostCertificate` + `HostPrivateKey`
+   (PKCS#8, unwrap to PKCS#1 for Security.framework), root from
+   `RootCertificate`.
+4. Values are read with `Request: GetValue`, not `QueryType` (`QueryType`
+   returns the daemon type only).
+
+Consequence: **lockdown, pairing and anything served through `StartService`
+(installationproxy, afc, zipconduit) do not need the RSD tunnel.** The QUIC
+tunnel is still required for DTX-based services (accessibility tree,
+instruments, process control) and for the media path.
 
 ## ABI contract
 

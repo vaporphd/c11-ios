@@ -388,7 +388,7 @@ int usbmuxd_connect_service(int device_id, uint16_t port, int *out_fd, char *err
     }
     put_le32(frame + 0, (uint32_t)(USBMUXD_HEADER_LEN + (size_t)n));
     put_le32(frame + 4, USBMUXD_PROTOCOL_VERSION);
-    put_le32(frame + 8, USBMUXD_TYPE_CONNECT);
+    put_le32(frame + 8, USBMUXD_TYPE_REQUEST);
     put_le32(frame + 12, 1);
     memcpy(frame + USBMUXD_HEADER_LEN, body, (size_t)n);
 
@@ -463,4 +463,159 @@ done:
         close(fd);
     }
     return rc;
+}
+
+static uint8_t *usbmuxd_request(const char *body, size_t body_len, size_t *out_len, char *err,
+                                size_t errlen) {
+    *out_len = 0;
+    int fd = dial_usbmuxd();
+    if (fd < 0) {
+        snprintf(err, errlen, "usbmuxd: cannot connect: %s", strerror(errno));
+        return NULL;
+    }
+    uint8_t *frame = calloc(1, USBMUXD_HEADER_LEN + body_len);
+    if (frame == NULL) {
+        close(fd);
+        snprintf(err, errlen, "usbmuxd: out of memory");
+        return NULL;
+    }
+    put_le32(frame + 0, (uint32_t)(USBMUXD_HEADER_LEN + body_len));
+    put_le32(frame + 4, USBMUXD_PROTOCOL_VERSION);
+    put_le32(frame + 8, USBMUXD_TYPE_REQUEST);
+    put_le32(frame + 12, 1);
+    memcpy(frame + USBMUXD_HEADER_LEN, body, body_len);
+    if (write_all(fd, frame, USBMUXD_HEADER_LEN + body_len) != 0) {
+        snprintf(err, errlen, "usbmuxd: write: %s", strerror(errno));
+        free(frame);
+        close(fd);
+        return NULL;
+    }
+    free(frame);
+
+    uint8_t header[USBMUXD_HEADER_LEN];
+    if (read_all(fd, header, sizeof(header)) != 0) {
+        snprintf(err, errlen, "usbmuxd: read header: %s", strerror(errno));
+        close(fd);
+        return NULL;
+    }
+    uint32_t total = get_le32(header);
+    if (total < USBMUXD_HEADER_LEN || total > 16 * 1024 * 1024) {
+        snprintf(err, errlen, "usbmuxd: bad frame length %u", total);
+        close(fd);
+        return NULL;
+    }
+    size_t payload_len = total - USBMUXD_HEADER_LEN;
+    uint8_t *payload = malloc(payload_len ? payload_len : 1);
+    if (payload == NULL) {
+        close(fd);
+        snprintf(err, errlen, "usbmuxd: out of memory");
+        return NULL;
+    }
+    if (read_all(fd, payload, payload_len) != 0) {
+        snprintf(err, errlen, "usbmuxd: read payload: %s", strerror(errno));
+        free(payload);
+        close(fd);
+        return NULL;
+    }
+    close(fd);
+    *out_len = payload_len;
+    return payload;
+}
+
+static char *cf_data_to_string(CFTypeRef v) {
+    if (v == NULL || CFGetTypeID(v) != CFDataGetTypeID()) {
+        return NULL;
+    }
+    CFIndex n = CFDataGetLength((CFDataRef)v);
+    char *s = malloc((size_t)n + 1);
+    if (s == NULL) {
+        return NULL;
+    }
+    memcpy(s, CFDataGetBytePtr((CFDataRef)v), (size_t)n);
+    s[n] = 0;
+    return s;
+}
+
+int usbmuxd_read_pair_record(const char *udid, pair_record *out, char *err, size_t errlen) {
+    memset(out, 0, sizeof(*out));
+    char body[512];
+    int n = snprintf(body, sizeof(body),
+                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                     "<plist version=\"1.0\"><dict>"
+                     "<key>MessageType</key><string>ReadPairRecord</string>"
+                     "<key>PairRecordID</key><string>%s</string>"
+                     "</dict></plist>",
+                     udid);
+    size_t payload_len = 0;
+    uint8_t *payload = usbmuxd_request(body, (size_t)n, &payload_len, err, errlen);
+    if (payload == NULL) {
+        return C11_IOS_ERR_IO;
+    }
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, payload, (CFIndex)payload_len);
+    free(payload);
+    CFPropertyListRef plist = data ? CFPropertyListCreateWithData(kCFAllocatorDefault, data, 0, NULL, NULL) : NULL;
+    if (data) {
+        CFRelease(data);
+    }
+    if (plist == NULL || CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
+        snprintf(err, errlen, "pair: response is not a plist dictionary");
+        if (plist) {
+            CFRelease(plist);
+        }
+        return C11_IOS_ERR_PROTOCOL;
+    }
+    CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, "PairRecordData", kCFStringEncodingUTF8);
+    CFTypeRef raw = key ? CFDictionaryGetValue((CFDictionaryRef)plist, key) : NULL;
+    if (key) {
+        CFRelease(key);
+    }
+    if (raw == NULL || CFGetTypeID(raw) != CFDataGetTypeID()) {
+        snprintf(err, errlen, "pair: no PairRecordData");
+        CFRelease(plist);
+        return C11_IOS_ERR_PROTOCOL;
+    }
+    CFDataRef inner = (CFDataRef)raw;
+    CFPropertyListRef rec = CFPropertyListCreateWithData(kCFAllocatorDefault, inner, 0, NULL, NULL);
+    CFRelease(plist);
+    if (rec == NULL || CFGetTypeID(rec) != CFDictionaryGetTypeID()) {
+        snprintf(err, errlen, "pair: PairRecordData is not a plist");
+        if (rec) {
+            CFRelease(rec);
+        }
+        return C11_IOS_ERR_PROTOCOL;
+    }
+    CFDictionaryRef d = (CFDictionaryRef)rec;
+    out->host_id = dict_string(d, "HostID");
+    out->system_buid = dict_string(d, "SystemBUID");
+    CFStringRef k = CFStringCreateWithCString(kCFAllocatorDefault, "HostCertificate", kCFStringEncodingUTF8);
+    if (k) {
+        out->host_cert_pem = cf_data_to_string(CFDictionaryGetValue(d, k));
+        CFRelease(k);
+    }
+    k = CFStringCreateWithCString(kCFAllocatorDefault, "HostPrivateKey", kCFStringEncodingUTF8);
+    if (k) {
+        out->host_key_pem = cf_data_to_string(CFDictionaryGetValue(d, k));
+        CFRelease(k);
+    }
+    k = CFStringCreateWithCString(kCFAllocatorDefault, "RootCertificate", kCFStringEncodingUTF8);
+    if (k) {
+        out->root_cert_pem = cf_data_to_string(CFDictionaryGetValue(d, k));
+        CFRelease(k);
+    }
+    CFRelease(rec);
+    if (out->host_id == NULL || out->host_cert_pem == NULL || out->host_key_pem == NULL) {
+        snprintf(err, errlen, "pair: record is incomplete");
+        pair_record_free(out);
+        return C11_IOS_ERR_PROTOCOL;
+    }
+    return C11_IOS_OK;
+}
+
+void pair_record_free(pair_record *pr) {
+    free(pr->host_id);
+    free(pr->system_buid);
+    free(pr->host_cert_pem);
+    free(pr->host_key_pem);
+    free(pr->root_cert_pem);
+    memset(pr, 0, sizeof(*pr));
 }
