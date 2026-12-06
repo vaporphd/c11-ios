@@ -95,6 +95,22 @@ int tunnel_service_connect(const tunnel_session *session, const char *service, i
     return 0;
 }
 
+int tunnel_service_connect_raw(const tunnel_session *session, const char *service, int *fd,
+                               char *err, size_t errlen) {
+    uint32_t port = rsd_service_port(&session->rsd, service);
+    if (port == 0) {
+        snprintf(err, errlen, "%s is not offered by the device", service);
+        return -1;
+    }
+    int sock = connect_host(session->ip, (int)port);
+    if (sock < 0) {
+        snprintf(err, errlen, "connect %s: %s", service, strerror(errno));
+        return -1;
+    }
+    *fd = sock;
+    return 0;
+}
+
 void tunnel_close(tunnel_session *session) {
     remotepairing_close(session->rp);
     session->rp = NULL;

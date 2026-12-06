@@ -26,6 +26,9 @@ typedef struct {
 int tunnel_open(const char *udid, tunnel_session *out, char *err, size_t errlen);
 int tunnel_service_connect(const tunnel_session *session, const char *service, int *fd, char *err,
                            size_t errlen);
+/* Raw TCP to the service port, without the RemoteXPC init (DTX services). */
+int tunnel_service_connect_raw(const tunnel_session *session, const char *service, int *fd,
+                               char *err, size_t errlen);
 void tunnel_close(tunnel_session *session);
 
 #endif /* C11_IOS_TUNNEL_H */

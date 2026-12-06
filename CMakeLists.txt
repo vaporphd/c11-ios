@@ -19,6 +19,8 @@ add_library(c11_ios STATIC
     src/remotepairing.c
     src/tunnel.c
     src/coredevice.c
+    src/bplist.c
+    src/dtx.c
 )
 target_include_directories(c11_ios
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -62,6 +64,10 @@ add_executable(c11-ios-xpc-test tests/xpc_test.c src/xpc.c)
 target_include_directories(c11-ios-xpc-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME xpc COMMAND c11-ios-xpc-test)
 
+add_executable(c11-ios-bplist-test tests/bplist_test.c src/bplist.c)
+target_include_directories(c11-ios-bplist-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_test(NAME bplist COMMAND c11-ios-bplist-test)
+
 add_executable(c11-ios-xpc-writer-test tests/xpc_writer_test.c src/xpc_writer.c)
 target_include_directories(c11-ios-xpc-writer-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME xpc-writer COMMAND c11-ios-xpc-writer-test)
@@ -73,6 +79,10 @@ add_test(NAME rsd COMMAND c11-ios-rsd-test)
 add_executable(c11-ios-launch tools/launch.c)
 target_include_directories(c11-ios-launch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(c11-ios-launch PRIVATE c11_ios)
+
+add_executable(c11-ios-dtx tools/dtx.c)
+target_include_directories(c11-ios-dtx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-dtx PRIVATE c11_ios)
 
 add_executable(c11-ios-processes tools/processes.c)
 target_include_directories(c11-ios-processes PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
