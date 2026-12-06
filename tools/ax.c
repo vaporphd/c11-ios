@@ -135,7 +135,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s <udid> [moves]\n", argv[0]);
         return 2;
     }
-    int moves = argc > 2 ? atoi(argv[2]) : 5;
+    int moves = argc > 2 ? atoi(argv[2]) : 100;
     char err[512] = {0};
     tunnel_session session;
     if (tunnel_open(argv[1], &session, err, sizeof(err)) != 0) {
@@ -172,6 +172,8 @@ int main(int argc, char **argv) {
         goto done;
     }
 
+    char *visited[256] = {0};
+    size_t visited_count = 0;
     for (int move = 0; move < moves; move++) {
         /* {"ObjectType":"passthrough","Value":{"allowNonAX":..,
          *  "direction":4,"includeContainers":1}} — the daemon's own wrapper. */
@@ -253,6 +255,29 @@ int main(int argc, char **argv) {
         printf("element %d: %s", move, caption ? caption : "(no caption)");
         print_platform_id(event);
         printf("\n");
+        const bpl_value *pid_value = find_value(event, "PlatformElementValue_v1", 0);
+        if (pid_value != NULL && pid_value->kind == BPL_DATA) {
+            char id[256] = {0};
+            size_t limit = pid_value->data_len < 120 ? pid_value->data_len : 120;
+            for (size_t i = 0; i < limit; i++) {
+                snprintf(id + i * 2, sizeof(id) - i * 2, "%02X", pid_value->data[i]);
+            }
+            int seen = 0;
+            for (size_t i = 0; i < visited_count; i++) {
+                if (strcmp(visited[i], id) == 0) {
+                    seen = 1;
+                    break;
+                }
+            }
+            if (seen) {
+                printf("loop detected after %zu elements\n", visited_count);
+                bpl_value_free(event);
+                break;
+            }
+            if (visited_count < sizeof(visited) / sizeof(visited[0])) {
+                visited[visited_count++] = strdup(id);
+            }
+        }
         if (getenv("C11_AX_VERBOSE")) {
             dump_value(event, 0);
             printf("\n");
@@ -261,6 +286,9 @@ int main(int argc, char **argv) {
     }
 
 done:
+    for (size_t i = 0; i < visited_count; i++) {
+        free(visited[i]);
+    }
     dtx_close(dtx);
     tunnel_close(&session);
     return 0;
