@@ -11,7 +11,7 @@ behaviour are the reference; the code here is written from scratch.
 
 | Milestone | Scope | State |
 |---|---|---|
-| M1 | usbmuxd framing, ListDevices, userspace QUIC tunnel, lockdown/pairing/TLS, StartService, RSD handshake | in progress — ListDevices works; tunnel is the critical path (lockdown is refused over usbmuxd on iOS 17+) |
+| M1 | usbmuxd framing, ListDevices, RSD handshake (HTTP/2 + XPC), userspace QUIC tunnel, lockdown/pairing/TLS | in progress — ListDevices and the RSD handshake work against a mock; live RSD is blocked by the relay interface (see docs/tunnel-design.md) |
 | M1-diff | compare list/services with go-ios | list done |
 | M3 | instruments: screenshot, process control, syslog, crash reports | not started |
 | M4 | installationproxy, install/uninstall | not started |
@@ -46,7 +46,7 @@ MIT. See [LICENSE](LICENSE).
 ## Checks
 
 ```sh
-make test                 # abi test
+make test                 # abi, h2, xpc, rsd tests
 make xcframework          # universal static library + header
 PATH="$HOME/go/bin:$PATH" ./scripts/diff-list.sh   # list matches go-ios
 ```
