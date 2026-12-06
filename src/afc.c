@@ -80,23 +80,29 @@ static int conn_send_write(afc_conn *c, uint64_t handle, const void *data, size_
     put_le64(header + 16, 40 + 8);
     put_le64(header + 24, ++c->pkt);
     put_le64(header + 32, AFC_OP_FILE_WRITE);
-    uint8_t handle_le[8];
-    put_le64(handle_le, handle);
-    if (c->session != NULL) {
-        if (tls_raw_write(c->session, header, sizeof(header), err, errlen) != 0 ||
-            tls_raw_write(c->session, handle_le, sizeof(handle_le), err, errlen) != 0 ||
-            (len > 0 && tls_raw_write(c->session, data, len, err, errlen) != 0)) {
-            return -1;
-        }
-        return 0;
-    }
-    if (write(c->fd, header, sizeof(header)) != (ssize_t)sizeof(header) ||
-        write(c->fd, handle_le, sizeof(handle_le)) != (ssize_t)sizeof(handle_le) ||
-        (len > 0 && write(c->fd, data, len) != (ssize_t)len)) {
-        snprintf(err, errlen, "afc: write packet");
+    uint8_t *packet = malloc(sizeof(header) + 8 + len);
+    if (packet == NULL) {
+        snprintf(err, errlen, "afc: out of memory");
         return -1;
     }
-    return 0;
+    memcpy(packet, header, sizeof(header));
+    put_le64(packet + sizeof(header), handle);
+    if (len > 0) {
+        memcpy(packet + sizeof(header) + 8, data, len);
+    }
+    int rc;
+    if (c->session != NULL) {
+        rc = tls_raw_write(c->session, packet, sizeof(header) + 8 + len, err, errlen);
+    } else {
+        rc = write(c->fd, packet, sizeof(header) + 8 + len) == (ssize_t)(sizeof(header) + 8 + len)
+                 ? 0
+                 : -1;
+        if (rc != 0) {
+            snprintf(err, errlen, "afc: write packet");
+        }
+    }
+    free(packet);
+    return rc;
 }
 
 static int conn_recv(afc_conn *c, uint64_t *op, char **payload, uint64_t *len, char *err,
@@ -157,6 +163,35 @@ static int conn_recv(afc_conn *c, uint64_t *op, char **payload, uint64_t *len, c
     return 0;
 }
 
+/* recv_data skips empty acknowledgements until a DATA packet with a body, or
+ * reports a status error. Some services send an empty packet first. */
+static int recv_data(afc_conn *c, char **payload, uint64_t *len, char *err, size_t errlen) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint64_t op = 0;
+        char *buf = NULL;
+        uint64_t n = 0;
+        if (conn_recv(c, &op, &buf, &n, err, errlen) != 0) {
+            return -1;
+        }
+        if (op == AFC_OP_DATA && n > 0) {
+            *payload = buf;
+            *len = n;
+            return 0;
+        }
+        if (op == AFC_OP_STATUS) {
+            uint64_t status = n >= 8 ? get_le64((const uint8_t *)buf) : 1;
+            if (status != 0) {
+                snprintf(err, errlen, "afc: status %llu", (unsigned long long)status);
+                free(buf);
+                return -1;
+            }
+        }
+        free(buf);
+    }
+    snprintf(err, errlen, "afc: no data packet");
+    return -1;
+}
+
 static int expect_status(afc_conn *c, char *err, size_t errlen) {
     uint64_t op = 0, len = 0;
     char *payload = NULL;
@@ -164,6 +199,10 @@ static int expect_status(afc_conn *c, char *err, size_t errlen) {
         return -1;
     }
     int rc = -1;
+    if (getenv("C11_AFC_DEBUG")) {
+        fprintf(stderr, "afc: status reply op=0x%llx len=%llu\n", (unsigned long long)op,
+                (unsigned long long)len);
+    }
     if (op == AFC_OP_STATUS && len >= 8) {
         uint64_t status = get_le64((const uint8_t *)payload);
         if (status == 0) {
@@ -239,14 +278,9 @@ int afc_size(const char *udid, const char *remote_path, uint64_t *size, char *er
     if (sent != 0) {
         goto done;
     }
-    uint64_t op = 0, len = 0;
+    uint64_t len = 0;
     char *payload = NULL;
-    if (conn_recv(&c, &op, &payload, &len, err, errlen) != 0) {
-        goto done;
-    }
-    if (op != AFC_OP_DATA) {
-        snprintf(err, errlen, "afc: info failed (op 0x%llx)", (unsigned long long)op);
-        free(payload);
+    if (recv_data(&c, &payload, &len, err, errlen) != 0) {
         goto done;
     }
     if (getenv("C11_AFC_DEBUG")) {
@@ -334,15 +368,9 @@ int afc_get(const char *udid, const char *remote_path, char **out, size_t *out_l
         afc_close(&c, handle);
         goto done;
     }
-    uint64_t op = 0, len = 0;
+    uint64_t len = 0;
     char *reply = NULL;
-    if (conn_recv(&c, &op, &reply, &len, err, errlen) != 0) {
-        afc_close(&c, handle);
-        goto done;
-    }
-    if (op != AFC_OP_DATA) {
-        snprintf(err, errlen, "afc: read failed (op 0x%llx)", (unsigned long long)op);
-        free(reply);
+    if (recv_data(&c, &reply, &len, err, errlen) != 0) {
         afc_close(&c, handle);
         goto done;
     }

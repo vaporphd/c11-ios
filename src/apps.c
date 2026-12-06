@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include "apps.h"
@@ -210,6 +212,9 @@ int service_open(const char *udid, const char *service_name, void **session, int
         pair_record_free(&pr);
         return -1;
     }
+    struct timeval tv = {.tv_sec = 8, .tv_usec = 0};
+    setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     if (service_ssl) {
         if (service_tls_begin(sfd, &pr, session, err, errlen) != C11_IOS_OK) {
             close(sfd);
