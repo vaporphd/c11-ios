@@ -16,6 +16,7 @@
 #define AFC_SERVICE "com.apple.afc"
 #define AFC_OP_STATUS 0x1
 #define AFC_OP_DATA 0x2
+#define AFC_OP_GET_FILE_INFO 0xa
 #define AFC_OP_FILE_OPEN 0xd
 #define AFC_OP_FILE_READ 0xf
 #define AFC_OP_FILE_WRITE 0x10
@@ -168,6 +169,10 @@ static int afc_open(afc_conn *c, const char *path, uint64_t mode, uint64_t *hand
     if (conn_recv(c, &op, &reply, &len, err, errlen) != 0) {
         return -1;
     }
+    if (getenv("C11_AFC_DEBUG")) {
+        fprintf(stderr, "afc: open reply op=0x%llx len=%llu\n", (unsigned long long)op,
+                (unsigned long long)len);
+    }
     if (op != AFC_OP_FILE_OPEN_RESULT || len < 8) {
         snprintf(err, errlen, "afc: open failed (op 0x%llx len %llu)", (unsigned long long)op,
                  (unsigned long long)len);
@@ -187,6 +192,62 @@ static void afc_close(afc_conn *c, uint64_t handle) {
     (void)expect_status(c, err, sizeof(err));
 }
 
+int afc_size(const char *udid, const char *remote_path, uint64_t *size, char *err, size_t errlen) {
+    *size = 0;
+    afc_conn c = {0};
+    if (service_open(udid, AFC_SERVICE, &c.session, &c.fd, err, errlen) != 0) {
+        return -1;
+    }
+    int rc = -1;
+    size_t path_len = strlen(remote_path) + 1;
+    char *pathz = calloc(1, path_len);
+    if (pathz == NULL) {
+        goto done;
+    }
+    memcpy(pathz, remote_path, path_len - 1);
+    int sent = conn_send(&c, AFC_OP_GET_FILE_INFO, pathz, path_len, err, errlen);
+    free(pathz);
+    if (sent != 0) {
+        goto done;
+    }
+    uint64_t op = 0, len = 0;
+    char *payload = NULL;
+    if (conn_recv(&c, &op, &payload, &len, err, errlen) != 0) {
+        goto done;
+    }
+    if (op != AFC_OP_DATA) {
+        snprintf(err, errlen, "afc: info failed (op 0x%llx)", (unsigned long long)op);
+        free(payload);
+        goto done;
+    }
+    if (getenv("C11_AFC_DEBUG")) {
+        fprintf(stderr, "afc: info reply len=%llu: ", (unsigned long long)len);
+        for (size_t i = 0; i < len && i < 64; i++) {
+            unsigned char ch = (unsigned char)payload[i];
+            fprintf(stderr, ch >= 32 && ch < 127 ? "%c." : "%02x.", ch);
+        }
+        fprintf(stderr, "\n");
+    }
+    /* Key/value stream: "st_size\0" followed by a uint64. */
+    for (size_t i = 0; i + 8 < len; i++) {
+        if (memcmp(payload + i, "st_size", 7) == 0 && payload[i + 7] == 0) {
+            memcpy(size, payload + i + 8, 8);
+            rc = 0;
+            break;
+        }
+    }
+    if (rc != 0) {
+        snprintf(err, errlen, "afc: st_size not found");
+    }
+    free(payload);
+done:
+    if (c.session != NULL) {
+        lockdown_tls_end(c.session);
+    }
+    close(c.fd);
+    return rc;
+}
+
 int afc_put(const char *udid, const char *remote_path, const void *data, size_t len, char *err,
             size_t errlen) {
     afc_conn c = {0};
@@ -195,7 +256,7 @@ int afc_put(const char *udid, const char *remote_path, const void *data, size_t 
     }
     int rc = -1;
     uint64_t handle = 0;
-    if (afc_open(&c, remote_path, AFC_MODE_RW, &handle, err, errlen) != 0) {
+    if (afc_open(&c, remote_path, AFC_MODE_WRONLY, &handle, err, errlen) != 0) {
         goto done;
     }
     for (size_t off = 0; off < len;) {

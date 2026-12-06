@@ -11,9 +11,19 @@
 #include "afc.h"
 
 int main(int argc, char **argv) {
+    if (argc >= 4 && strcmp(argv[1], "info") == 0) {
+        char ierr[512] = {0};
+        uint64_t size = 0;
+        if (afc_size(argv[2], argv[3], &size, ierr, sizeof(ierr)) != 0) {
+            fprintf(stderr, "info: %s\n", ierr);
+            return 1;
+        }
+        printf("%s size=%llu\n", argv[3], (unsigned long long)size);
+        return 0;
+    }
     if (argc < 5) {
-        fprintf(stderr, "usage: %s put <udid> <local> <remote>\n       %s get <udid> <remote> <local>\n",
-                argv[0], argv[0]);
+        fprintf(stderr, "usage: %s put <udid> <local> <remote>\n       %s get <udid> <remote> <local>\n       %s info <udid> <remote>\n",
+                argv[0], argv[0], argv[0]);
         return 2;
     }
     char err[512] = {0};

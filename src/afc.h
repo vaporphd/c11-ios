@@ -13,6 +13,7 @@
 
 int afc_put(const char *udid, const char *remote_path, const void *data, size_t len, char *err,
             size_t errlen);
+int afc_size(const char *udid, const char *remote_path, uint64_t *size, char *err, size_t errlen);
 int afc_get(const char *udid, const char *remote_path, char **out, size_t *out_len, char *err,
             size_t errlen);
 
