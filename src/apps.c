@@ -280,12 +280,11 @@ int apps_list(const char *udid, app_entry **out, size_t *count, char *err, size_
         if (k) {
             CFRelease(k);
         }
+        bool complete = status != NULL && strcmp(status, "Complete") == 0;
+        /* Browse streams the list in batches; append what is new. */
         if (list != NULL && CFGetTypeID(list) == CFArrayGetTypeID()) {
-            apps_free(apps, app_count);
             CFIndex cnt = CFArrayGetCount((CFArrayRef)list);
-            apps = calloc((size_t)(cnt > 0 ? cnt : 1), sizeof(*apps));
-            app_count = 0;
-            for (CFIndex i = 0; apps != NULL && i < cnt; i++) {
+            for (CFIndex i = 0; i < cnt; i++) {
                 CFTypeRef item = CFArrayGetValueAtIndex((CFArrayRef)list, i);
                 if (item == NULL || CFGetTypeID(item) != CFDictionaryGetTypeID()) {
                     continue;
@@ -295,15 +294,34 @@ int apps_list(const char *udid, app_entry **out, size_t *count, char *err, size_
                     .name = dict_str((CFDictionaryRef)item, "CFBundleName"),
                     .version = dict_str((CFDictionaryRef)item, "CFBundleShortVersionString"),
                 };
-                if (e.bundle_id != NULL) {
-                    apps[app_count++] = e;
+                if (e.bundle_id == NULL) {
+                    continue;
                 }
-            }
-            if (apps != NULL) {
+                bool seen = false;
+                for (size_t j = 0; j < app_count; j++) {
+                    if (strcmp(apps[j].bundle_id, e.bundle_id) == 0) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (seen) {
+                    free(e.bundle_id);
+                    free(e.name);
+                    free(e.version);
+                    continue;
+                }
+                app_entry *grown = realloc(apps, (app_count + 1) * sizeof(*apps));
+                if (grown == NULL) {
+                    free(e.bundle_id);
+                    free(e.name);
+                    free(e.version);
+                    continue;
+                }
+                apps = grown;
+                apps[app_count++] = e;
                 result = 0;
             }
         }
-        bool complete = status != NULL && strcmp(status, "Complete") == 0;
         free(status);
         if (error != NULL) {
             snprintf(err, errlen, "apps: Browse: %s", error);
