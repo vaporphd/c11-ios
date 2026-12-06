@@ -13,7 +13,7 @@ behaviour are the reference; the code here is written from scratch.
 |---|---|---|
 | M1 | usbmuxd framing, ListDevices, RSD handshake (HTTP/2 + XPC), tunnel, lockdown/pairing/TLS | done live — the native tunnel comes from `remotepairingd`, the RSD handshake yields 85 services; the QUIC userspace tunnel remains optional (docs/tunnel-design.md) |
 | M1-diff | compare list/services with go-ios | list done |
-| M3 | CoreDevice services, instruments, AX | screen capture works live; DTX/AX next |
+| M3 | CoreDevice services, instruments, AX | screen capture, process list, launch/terminate work; DTX transport live (370 processes, AX capabilities) |
 | M4 | installationproxy, install/uninstall | list, uninstall, AFC read/write (87 KB IPA round trip) and Install all work live |
 | M5 | device process: HID, RTP, HTTP Control API | not started |
 | M6 | WebRTC publisher (libwebrtc) | not started |
@@ -39,6 +39,8 @@ later option, not a current goal.
 ./build/c11-ios-rotate <udid> left        # CoreDevice devicecontrol
 ./build/c11-ios-processes <udid>          # CoreDevice appservice process list
 ./build/c11-ios-launch <udid> <bundle>    # launch; --terminate for SIGKILL
+./build/c11-ios-dtx <udid>                # Instruments DTX process list
+./build/c11-ios-dtx <udid> <service> <selector>  # generic DTX probe
 ./build/c11-ios-apps <udid>               # installation_proxy list (lockdown)
 ./build/c11-ios-apps --install <udid> <path-on-device>
 ```
@@ -58,7 +60,7 @@ MIT. See [LICENSE](LICENSE).
 ## Checks
 
 ```sh
-make test                 # abi, h2, xpc, xpc-writer, rsd tests
+make test                 # abi, h2, xpc, xpc-writer, bplist, rsd tests
 make xcframework          # universal static library + header
 PATH="$HOME/go/bin:$PATH" ./scripts/diff-list.sh   # list matches go-ios
 ```

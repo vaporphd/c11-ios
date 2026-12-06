@@ -88,3 +88,21 @@ Service channels reuse the same init. Requests need
 `WANTING_REPLY = 0x10000`; without it the device answers
 `RST_STREAM(STREAM_CLOSED)`. Streaming replies stop at a 64 KiB window unless
 the client returns credits with per-frame WINDOW_UPDATEs.
+
+## DTX (2026-12-06)
+
+DTX carries Instruments and the accessibility audit daemon. A message is a
+32-byte fragment header, a 16-byte payload header, the primitive-dictionary aux
+arguments and an NSKeyedArchiver payload. DISPATCH payloads archive the
+selector name; a multi-fragment message's first fragment declares the total
+size and carries no body.
+
+The client announces `com.apple.private.DTXBlockCompression=0` and
+`DTXConnection=1` via `_notifyOfPublishedCapabilities:`; the device replies
+with its own capability notification, which the client acknowledges.
+`dtservicehub` needs no check-in, while `.shim.remote` services (the
+accessibility daemon) answer the RSD check-in with two framed plists
+(`RSDCheckin`, `StartService`) before DTX starts.
+
+NSKeyedArchiver UIDs index the `$objects` array, not the binary plist object
+table — a distinction that silently corrupts archives when mixed up.
