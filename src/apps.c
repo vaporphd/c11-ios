@@ -119,6 +119,192 @@ static char *fd_recv(int fd, size_t *out_len, char *err, size_t errlen) {
     return payload;
 }
 
+/* open_proxy connects lockdown, starts installation_proxy and returns its
+ * session (TLS or raw) plus the pair record is released by the caller path. */
+static int open_proxy(const char *udid, void **session, int *sockfd, char *err, size_t errlen) {
+    *session = NULL;
+    *sockfd = -1;
+    device_info *devices = NULL;
+    size_t device_count = 0;
+    if (usbmuxd_list_devices(&devices, &device_count, err, errlen) != C11_IOS_OK) {
+        return -1;
+    }
+    int device_id = -1;
+    for (size_t i = 0; i < device_count; i++) {
+        if (strcmp(devices[i].udid, udid) == 0) {
+            device_id = devices[i].device_id;
+            break;
+        }
+    }
+    usbmuxd_free_devices(devices, device_count);
+    if (device_id < 0) {
+        snprintf(err, errlen, "apps: device not found");
+        return -1;
+    }
+    pair_record pr;
+    if (usbmuxd_read_pair_record(udid, &pr, err, errlen) != C11_IOS_OK) {
+        return -1;
+    }
+    int fd = -1;
+    if (usbmuxd_connect_service(device_id, LOCKDOWN_PORT, &fd, err, errlen) != C11_IOS_OK) {
+        pair_record_free(&pr);
+        return -1;
+    }
+    void *lockdown = NULL;
+    if (lockdown_tls_begin(fd, &pr, &lockdown, err, errlen) != C11_IOS_OK) {
+        close(fd);
+        pair_record_free(&pr);
+        return -1;
+    }
+    char body[512];
+    int n = snprintf(body, sizeof(body),
+                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                     "<plist version=\"1.0\"><dict>"
+                     "<key>Label</key><string>c11-ios</string>"
+                     "<key>Request</key><string>StartService</string>"
+                     "<key>Service</key><string>" INSTALLATION_PROXY "</string>"
+                     "</dict></plist>");
+    char *reply = NULL;
+    if (lockdown_tls_roundtrip(lockdown, body, (size_t)n, &reply, err, errlen) != C11_IOS_OK) {
+        lockdown_tls_end(lockdown);
+        close(fd);
+        pair_record_free(&pr);
+        return -1;
+    }
+    CFDataRef rdata = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)reply, (CFIndex)strlen(reply));
+    free(reply);
+    CFPropertyListRef rplist = rdata ? CFPropertyListCreateWithData(kCFAllocatorDefault, rdata, 0, NULL, NULL) : NULL;
+    if (rdata) {
+        CFRelease(rdata);
+    }
+    if (rplist == NULL || CFGetTypeID(rplist) != CFDictionaryGetTypeID()) {
+        snprintf(err, errlen, "apps: StartService reply is not a plist");
+        if (rplist) {
+            CFRelease(rplist);
+        }
+        lockdown_tls_end(lockdown);
+        close(fd);
+        pair_record_free(&pr);
+        return -1;
+    }
+    uint32_t service_port = dict_uint((CFDictionaryRef)rplist, "Port");
+    bool service_ssl = dict_bool((CFDictionaryRef)rplist, "EnableServiceSSL");
+    char *service_error = dict_str((CFDictionaryRef)rplist, "Error");
+    CFRelease(rplist);
+    lockdown_tls_end(lockdown);
+    close(fd);
+    if (service_error != NULL) {
+        snprintf(err, errlen, "apps: StartService: %s", service_error);
+        free(service_error);
+        pair_record_free(&pr);
+        return -1;
+    }
+    if (service_port == 0) {
+        snprintf(err, errlen, "apps: StartService returned no port");
+        pair_record_free(&pr);
+        return -1;
+    }
+    int sfd = -1;
+    if (usbmuxd_connect_service(device_id, (uint16_t)service_port, &sfd, err, errlen) != C11_IOS_OK) {
+        pair_record_free(&pr);
+        return -1;
+    }
+    if (service_ssl) {
+        if (service_tls_begin(sfd, &pr, session, err, errlen) != C11_IOS_OK) {
+            close(sfd);
+            pair_record_free(&pr);
+            return -1;
+        }
+    }
+    pair_record_free(&pr);
+    *sockfd = sfd;
+    return 0;
+}
+
+static int proxy_send(void *session, int fd, const char *body, size_t len, char *err, size_t errlen) {
+    if (session != NULL) {
+        return lockdown_tls_send(session, body, len, err, errlen);
+    }
+    return fd_send(fd, body, len, err, errlen);
+}
+
+static char *proxy_recv(void *session, int fd, size_t *len, char *err, size_t errlen) {
+    if (session != NULL) {
+        char *p = NULL;
+        if (lockdown_tls_recv(session, &p, len, err, errlen) != 0) {
+            return NULL;
+        }
+        return p;
+    }
+    return fd_recv(fd, len, err, errlen);
+}
+
+int apps_uninstall(const char *udid, const char *bundle_id, char *err, size_t errlen) {
+    void *session = NULL;
+    int fd = -1;
+    if (open_proxy(udid, &session, &fd, err, errlen) != 0) {
+        return -1;
+    }
+    char body[512];
+    int n = snprintf(body, sizeof(body),
+                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                     "<plist version=\"1.0\"><dict>"
+                     "<key>Command</key><string>Uninstall</string>"
+                     "<key>ApplicationIdentifier</key><string>%s</string>"
+                     "<key>ClientOptions</key><dict/>"
+                     "</dict></plist>",
+                     bundle_id);
+    if (proxy_send(session, fd, body, (size_t)n, err, errlen) != 0) {
+        goto fail;
+    }
+    for (;;) {
+        size_t len = 0;
+        char *reply = proxy_recv(session, fd, &len, err, errlen);
+        if (reply == NULL) {
+            goto fail;
+        }
+        CFDataRef d = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)reply, (CFIndex)len);
+        free(reply);
+        CFPropertyListRef p = d ? CFPropertyListCreateWithData(kCFAllocatorDefault, d, 0, NULL, NULL) : NULL;
+        if (d) {
+            CFRelease(d);
+        }
+        if (p == NULL || CFGetTypeID(p) != CFDictionaryGetTypeID()) {
+            if (p) {
+                CFRelease(p);
+            }
+            snprintf(err, errlen, "apps: Uninstall reply is not a plist");
+            goto fail;
+        }
+        CFDictionaryRef rep = (CFDictionaryRef)p;
+        char *status = dict_str(rep, "Status");
+        char *error = dict_str(rep, "Error");
+        bool complete = status != NULL && strcmp(status, "Complete") == 0;
+        free(status);
+        if (error != NULL) {
+            snprintf(err, errlen, "apps: Uninstall: %s", error);
+            free(error);
+            CFRelease(p);
+            goto fail;
+        }
+        CFRelease(p);
+        if (complete) {
+            break;
+        }
+    }
+    if (session != NULL) {
+        lockdown_tls_end(session);
+    }
+    close(fd);
+    return 0;
+fail:
+    if (session != NULL) {
+        lockdown_tls_end(session);
+    }
+    close(fd);
+    return -1;
+}
+
 int apps_list(const char *udid, app_entry **out, size_t *count, char *err, size_t errlen) {
     *out = NULL;
     *count = 0;
