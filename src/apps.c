@@ -208,9 +208,6 @@ int service_open(const char *udid, const char *service_name, void **session, int
         return -1;
     }
     if (getenv("C11_AFC_DEBUG")) {
-        fprintf(stderr, "service %s port=%u ssl=%d\n", service_name, service_port, service_ssl);
-    }
-    if (getenv("C11_AFC_DEBUG")) {
         fprintf(stderr, "service %s port=%u ssl=%d\n", service_name, service_port,
                 service_ssl ? 1 : 0);
     }
@@ -328,13 +325,11 @@ int apps_install(const char *udid, const char *remote_path, char *err, size_t er
     int n = snprintf(body, sizeof(body),
                      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
                      "<plist version=\"1.0\"><dict>"
+                     "<key>ClientOptions</key><dict/>"
                      "<key>Command</key><string>Install</string>"
-                     "<key>ClientOptions</key><dict>"
-                     "<key>PackagePath</key><string>%s</string>"
-                     "</dict>"
                      "<key>PackagePath</key><string>%s</string>"
                      "</dict></plist>",
-                     remote_path, remote_path);
+                     remote_path);
     int rc = -1;
     if (proxy_send(session, fd, body, (size_t)n, err, errlen) != 0) {
         goto done;

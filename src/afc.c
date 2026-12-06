@@ -76,28 +76,28 @@ static int conn_send(afc_conn *c, uint64_t op, const void *payload, uint64_t len
  * packet holds only the 8-byte handle, the data follows it in the stream. */
 static int conn_send_write(afc_conn *c, uint64_t handle, uint64_t offset, const void *data,
                            size_t len, char *err, size_t errlen) {
-    (void)offset;
     uint8_t header[40];
     memcpy(header, "CFA6LPAA", 8);
-    put_le64(header + 8, len + 40 + 8);
-    put_le64(header + 16, 40 + 8);
+    put_le64(header + 8, len + 40 + 16);
+    put_le64(header + 16, 40 + 16);
     put_le64(header + 24, ++c->pkt);
     put_le64(header + 32, AFC_OP_FILE_WRITE_OFFSET);
-    uint8_t *packet = malloc(sizeof(header) + 8 + len);
+    uint8_t *packet = malloc(sizeof(header) + 16 + len);
     if (packet == NULL) {
         snprintf(err, errlen, "afc: out of memory");
         return -1;
     }
     memcpy(packet, header, sizeof(header));
     put_le64(packet + sizeof(header), handle);
+    put_le64(packet + sizeof(header) + 8, offset);
     if (len > 0) {
-        memcpy(packet + sizeof(header) + 8, data, len);
+        memcpy(packet + sizeof(header) + 16, data, len);
     }
     int rc;
     if (c->session != NULL) {
-        rc = tls_raw_write(c->session, packet, sizeof(header) + 8 + len, err, errlen);
+        rc = tls_raw_write(c->session, packet, sizeof(header) + 16 + len, err, errlen);
     } else {
-        rc = write(c->fd, packet, sizeof(header) + 8 + len) == (ssize_t)(sizeof(header) + 8 + len)
+        rc = write(c->fd, packet, sizeof(header) + 16 + len) == (ssize_t)(sizeof(header) + 16 + len)
                  ? 0
                  : -1;
         if (rc != 0) {
@@ -142,7 +142,9 @@ static int conn_recv(afc_conn *c, uint64_t *op, char **payload, uint64_t *len, c
         snprintf(err, errlen, "afc: bad packet length");
         return -1;
     }
-    uint64_t body = this_len - 40;
+    /* Response packets carry their body across entire_length; this_length only
+     * covers the leading fragment (often just the 40-byte header). */
+    uint64_t body = total - 40;
     char *buf = malloc((size_t)body + 1);
     if (buf == NULL) {
         return -1;
@@ -299,11 +301,14 @@ int afc_size(const char *udid, const char *remote_path, uint64_t *size, char *er
         }
         fprintf(stderr, "\n");
     }
-    /* Key/value stream: "st_size\0" followed by a uint64. */
-    for (size_t i = 0; i + 8 < len; i++) {
+    /* Key/value stream of C strings: "st_size\0" then the decimal value. */
+    for (size_t i = 0; i + 8 <= len; i++) {
         if (memcmp(payload + i, "st_size", 7) == 0 && payload[i + 7] == 0) {
-            memcpy(size, payload + i + 8, 8);
-            rc = 0;
+            const char *val = payload + i + 8;
+            if (val < payload + len) {
+                *size = strtoull(val, NULL, 10);
+                rc = 0;
+            }
             break;
         }
     }
@@ -369,23 +374,46 @@ int afc_get(const char *udid, const char *remote_path, char **out, size_t *out_l
     if (afc_open(&c, remote_path, AFC_MODE_RDONLY, &handle, err, errlen) != 0) {
         goto done;
     }
-    uint8_t payload[24];
-    put_le64(payload, handle);
-    put_le64(payload + 8, 1 << 20);
-    put_le64(payload + 16, 0);
-    if (conn_send(&c, AFC_OP_FILE_READ_OFFSET, payload, sizeof(payload), err, errlen) != 0) {
-        afc_close(&c, handle);
-        goto done;
+    size_t total = 0;
+    char *acc = NULL;
+    for (;;) {
+        uint8_t payload[16];
+        put_le64(payload, handle);
+        put_le64(payload + 8, 1 << 20);
+        if (conn_send(&c, AFC_OP_FILE_READ, payload, sizeof(payload), err, errlen) != 0) {
+            free(acc);
+            afc_close(&c, handle);
+            goto done;
+        }
+        uint64_t len = 0;
+        char *reply = NULL;
+        if (recv_data(&c, &reply, &len, err, errlen) != 0) {
+            free(acc);
+            afc_close(&c, handle);
+            goto done;
+        }
+        char *grown = realloc(acc, total + (size_t)len);
+        if (grown == NULL) {
+            free(reply);
+            free(acc);
+            afc_close(&c, handle);
+            snprintf(err, errlen, "afc: out of memory");
+            goto done;
+        }
+        acc = grown;
+        if (len > 0) {
+            memcpy(acc + total, reply, (size_t)len);
+        }
+        total += (size_t)len;
+        int eof = len < (1u << 20);
+        free(reply);
+        if (eof) {
+            break;
+        }
     }
-    uint64_t len = 0;
-    char *reply = NULL;
-    if (recv_data(&c, &reply, &len, err, errlen) != 0) {
-        afc_close(&c, handle);
-        goto done;
-    }
-    *out = reply;
-    *out_len = (size_t)len;
     afc_close(&c, handle);
+    *out = acc;
+    *out_len = total;
     rc = 0;
 done:
     if (c.session != NULL) {
