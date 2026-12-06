@@ -84,6 +84,32 @@ typedef void (*c11_ios_ax_cb)(void *ctx, int status, const c11_ios_ax_element *e
 int c11_ios_ax_tree(c11_ios *ios, const char *udid, size_t max_elements, c11_ios_ax_cb cb,
                     void *ctx);
 
+/* One AXP element: the same tree with element frames. Strings are borrowed
+ * for the duration of the callback. */
+typedef struct {
+    const char *role;
+    const char *label;
+    const char *value;
+    const char *identifier;
+    int parent;
+    int depth;
+    int enabled;
+    int has_frame;
+    double x;
+    double y;
+    double width;
+    double height;
+} c11_ios_axp_element;
+
+typedef void (*c11_ios_axp_cb)(void *ctx, int status, const c11_ios_axp_element *elements,
+                               size_t count);
+
+/* Walk the frontmost app through AccessibilityPlatformTranslation. Unlike
+ * c11_ios_ax_tree, every element carries a frame in device points.
+ * max_elements bounds the walk (0 means the default). */
+int c11_ios_axp_tree(c11_ios *ios, const char *udid, size_t max_elements, c11_ios_axp_cb cb,
+                     void *ctx);
+
 /* Library version, e.g. "0.1.0". */
 const char *c11_ios_version(void);
 

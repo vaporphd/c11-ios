@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "ax.h"
+#include "axp.h"
 #include "internal.h"
 
 struct c11_ios {
@@ -246,6 +247,79 @@ int c11_ios_ax_tree(c11_ios *ios, const char *udid, size_t max_elements, c11_ios
     op->cb = cb;
     op->ctx = ctx;
     dispatch_async_f(ios->queue, op, run_ax);
+    return C11_IOS_OK;
+}
+
+typedef struct {
+    c11_ios *ios;
+    char *udid;
+    size_t max_elements;
+    c11_ios_axp_cb cb;
+    void *ctx;
+} axp_op;
+
+static void run_axp(void *arg) {
+    axp_op *op = arg;
+    char err[512] = {0};
+    axp_tree tree;
+    int rc = axp_walk(op->udid, op->max_elements, &tree, err, sizeof(err));
+    if (rc != 0) {
+        set_error(op->ios, err);
+        op->cb(op->ctx, C11_IOS_ERR_IO, NULL, 0);
+        free(op->udid);
+        free(op);
+        return;
+    }
+    c11_ios_axp_element *view = calloc(tree.count ? tree.count : 1, sizeof(*view));
+    if (view == NULL) {
+        axp_tree_free(&tree);
+        set_error(op->ios, "out of memory");
+        op->cb(op->ctx, C11_IOS_ERR_IO, NULL, 0);
+        free(op->udid);
+        free(op);
+        return;
+    }
+    for (size_t i = 0; i < tree.count; i++) {
+        const axp_element *e = &tree.items[i];
+        view[i].role = e->role;
+        view[i].label = e->label;
+        view[i].value = e->value;
+        view[i].identifier = e->identifier;
+        view[i].parent = e->parent;
+        view[i].depth = e->depth;
+        view[i].enabled = e->enabled;
+        view[i].has_frame = e->has_frame;
+        view[i].x = e->x;
+        view[i].y = e->y;
+        view[i].width = e->w;
+        view[i].height = e->h;
+    }
+    op->cb(op->ctx, C11_IOS_OK, view, tree.count);
+    free(view);
+    axp_tree_free(&tree);
+    free(op->udid);
+    free(op);
+}
+
+int c11_ios_axp_tree(c11_ios *ios, const char *udid, size_t max_elements, c11_ios_axp_cb cb,
+                     void *ctx) {
+    if (ios == NULL || udid == NULL || cb == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    axp_op *op = calloc(1, sizeof(*op));
+    if (op == NULL) {
+        return C11_IOS_ERR_IO;
+    }
+    op->udid = strdup(udid);
+    if (op->udid == NULL) {
+        free(op);
+        return C11_IOS_ERR_IO;
+    }
+    op->ios = ios;
+    op->max_elements = max_elements ? max_elements : 100;
+    op->cb = cb;
+    op->ctx = ctx;
+    dispatch_async_f(ios->queue, op, run_axp);
     return C11_IOS_OK;
 }
 
