@@ -121,7 +121,7 @@ static char *fd_recv(int fd, size_t *out_len, char *err, size_t errlen) {
 
 /* open_proxy connects lockdown, starts installation_proxy and returns its
  * session (TLS or raw) plus the pair record is released by the caller path. */
-static int open_proxy(const char *udid, void **session, int *sockfd, char *err, size_t errlen) {
+int service_open(const char *udid, const char *service_name, void **session, int *sockfd, char *err, size_t errlen) {
     *session = NULL;
     *sockfd = -1;
     device_info *devices = NULL;
@@ -162,8 +162,9 @@ static int open_proxy(const char *udid, void **session, int *sockfd, char *err, 
                      "<plist version=\"1.0\"><dict>"
                      "<key>Label</key><string>c11-ios</string>"
                      "<key>Request</key><string>StartService</string>"
-                     "<key>Service</key><string>" INSTALLATION_PROXY "</string>"
-                     "</dict></plist>");
+                     "<key>Service</key><string>%s</string>"
+                     "</dict></plist>",
+                     service_name);
     char *reply = NULL;
     if (lockdown_tls_roundtrip(lockdown, body, (size_t)n, &reply, err, errlen) != C11_IOS_OK) {
         lockdown_tls_end(lockdown);
@@ -242,7 +243,7 @@ static char *proxy_recv(void *session, int fd, size_t *len, char *err, size_t er
 int apps_uninstall(const char *udid, const char *bundle_id, char *err, size_t errlen) {
     void *session = NULL;
     int fd = -1;
-    if (open_proxy(udid, &session, &fd, err, errlen) != 0) {
+    if (service_open(udid, INSTALLATION_PROXY, &session, &fd, err, errlen) != 0) {
         return -1;
     }
     char body[512];

@@ -14,6 +14,7 @@ add_library(c11_ios STATIC
     src/rsd.c
     src/tls_lockdown.c
     src/apps.c
+    src/afc.c
 )
 target_include_directories(c11_ios
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -60,3 +61,7 @@ add_test(NAME rsd COMMAND c11-ios-rsd-test)
 add_executable(c11-ios-apps tools/apps.c)
 target_include_directories(c11-ios-apps PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(c11-ios-apps PRIVATE c11_ios)
+
+add_executable(c11-ios-afc tools/afc.c)
+target_include_directories(c11-ios-afc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-afc PRIVATE c11_ios)

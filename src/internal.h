@@ -65,6 +65,10 @@ int lockdown_tls_query(int fd, const pair_record *pr, const char *key, char **ou
 
 /* Reusable TLS lockdown session (opaque SSLContextRef). */
 int lockdown_tls_begin(int fd, const pair_record *pr, void **ctx, char *err, size_t errlen);
+/* service_open connects lockdown, starts a service and returns its session. */
+int service_open(const char *udid, const char *service_name, void **session, int *sockfd,
+                 char *err, size_t errlen);
+
 /* service_tls_begin runs TLS on a StartService socket (no StartSession). */
 int service_tls_begin(int fd, const pair_record *pr, void **ctx, char *err, size_t errlen);
 int lockdown_tls_roundtrip(void *ctx, const char *body, size_t body_len, char **out, char *err,
@@ -72,6 +76,9 @@ int lockdown_tls_roundtrip(void *ctx, const char *body, size_t body_len, char **
 void lockdown_tls_end(void *ctx);
 /* Stream-style access for services that send several replies per request. */
 int lockdown_tls_send(void *ctx, const char *body, size_t body_len, char *err, size_t errlen);
+/* Raw TLS stream access for protocols with their own framing (AFC). */
+int tls_raw_write(void *ctx, const void *buf, size_t len, char *err, size_t errlen);
+int tls_raw_read_exact(void *ctx, void *buf, size_t len, char *err, size_t errlen);
 int lockdown_tls_recv(void *ctx, char **out, size_t *out_len, char *err, size_t errlen);
 
 

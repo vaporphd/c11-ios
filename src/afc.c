@@ -1,0 +1,278 @@
+/*
+ * c11-ios — src/afc.c
+ * Copyright (c) 2026 Aleksey Cherkasskiy
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "afc.h"
+#include "internal.h"
+
+#define AFC_SERVICE "com.apple.afc"
+#define AFC_OP_STATUS 0x1
+#define AFC_OP_DATA 0x2
+#define AFC_OP_FILE_OPEN 0xd
+#define AFC_OP_FILE_READ 0xf
+#define AFC_OP_FILE_WRITE 0x10
+#define AFC_OP_FILE_CLOSE 0x14
+#define AFC_OP_FILE_OPEN_RESULT 0xe
+
+#define AFC_MODE_RDONLY 1
+#define AFC_MODE_RW 2
+#define AFC_MODE_WRONLY 3
+
+typedef struct {
+    void *session;
+    int fd;
+    uint64_t pkt;
+} afc_conn;
+
+static void put_le64(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) {
+        p[i] = (uint8_t)(v >> (8 * i));
+    }
+}
+
+static uint64_t get_le64(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) {
+        v = (v << 8) | p[i];
+    }
+    return v;
+}
+
+static int conn_send(afc_conn *c, uint64_t op, const void *payload, uint64_t len, char *err,
+                     size_t errlen) {
+    uint8_t header[40];
+    memcpy(header, "CFA6LPAA", 8);
+    put_le64(header + 8, len + 40);
+    put_le64(header + 16, len + 40);
+    put_le64(header + 24, ++c->pkt);
+    put_le64(header + 32, op);
+    if (c->session != NULL) {
+        if (tls_raw_write(c->session, header, sizeof(header), err, errlen) != 0 ||
+            (len > 0 && tls_raw_write(c->session, payload, (size_t)len, err, errlen) != 0)) {
+            return -1;
+        }
+        return 0;
+    }
+    if (write(c->fd, header, sizeof(header)) != (ssize_t)sizeof(header) ||
+        (len > 0 && write(c->fd, payload, (size_t)len) != (ssize_t)len)) {
+        snprintf(err, errlen, "afc: write packet");
+        return -1;
+    }
+    return 0;
+}
+
+static int conn_recv(afc_conn *c, uint64_t *op, char **payload, uint64_t *len, char *err,
+                     size_t errlen) {
+    uint8_t header[40];
+    if (c->session != NULL) {
+        if (tls_raw_read_exact(c->session, header, sizeof(header), err, errlen) != 0) {
+            return -1;
+        }
+    } else {
+        size_t off = 0;
+        while (off < sizeof(header)) {
+            ssize_t n = read(c->fd, header + off, sizeof(header) - off);
+            if (n <= 0) {
+                snprintf(err, errlen, "afc: read header");
+                return -1;
+            }
+            off += (size_t)n;
+        }
+    }
+    if (memcmp(header, "CFA6LPAA", 8) != 0) {
+        snprintf(err, errlen, "afc: bad magic");
+        return -1;
+    }
+    uint64_t total = get_le64(header + 8);
+    uint64_t this_len = get_le64(header + 16);
+    *op = get_le64(header + 32);
+    if (total < 40 || this_len < 40 || this_len > total) {
+        snprintf(err, errlen, "afc: bad packet length");
+        return -1;
+    }
+    uint64_t body = this_len - 40;
+    char *buf = malloc((size_t)body + 1);
+    if (buf == NULL) {
+        return -1;
+    }
+    size_t off = 0;
+    if (c->session != NULL) {
+        if (tls_raw_read_exact(c->session, buf, (size_t)body, err, errlen) != 0) {
+            free(buf);
+            return -1;
+        }
+        off = (size_t)body;
+    } else {
+        while (off < body) {
+            ssize_t n = read(c->fd, buf + off, (size_t)(body - off));
+            if (n <= 0) {
+                free(buf);
+                snprintf(err, errlen, "afc: read payload");
+                return -1;
+            }
+            off += (size_t)n;
+        }
+    }
+    buf[body] = 0;
+    *payload = buf;
+    *len = body;
+    return 0;
+}
+
+static int expect_status(afc_conn *c, char *err, size_t errlen) {
+    uint64_t op = 0, len = 0;
+    char *payload = NULL;
+    if (conn_recv(c, &op, &payload, &len, err, errlen) != 0) {
+        return -1;
+    }
+    int rc = -1;
+    if (op == AFC_OP_STATUS && len >= 8) {
+        uint64_t status = get_le64((const uint8_t *)payload);
+        if (status == 0) {
+            rc = 0;
+        } else {
+            snprintf(err, errlen, "afc: status %llu", (unsigned long long)status);
+        }
+    } else {
+        snprintf(err, errlen, "afc: unexpected reply op 0x%llx", (unsigned long long)op);
+    }
+    free(payload);
+    return rc;
+}
+
+static int afc_open(afc_conn *c, const char *path, uint64_t mode, uint64_t *handle, char *err,
+                    size_t errlen) {
+    size_t path_len = strlen(path);
+    size_t total = 8 + path_len;
+    char *payload = calloc(1, total);
+    if (payload == NULL) {
+        return -1;
+    }
+    put_le64((uint8_t *)payload, mode);
+    memcpy(payload + 8, path, path_len);
+    int rc = conn_send(c, AFC_OP_FILE_OPEN, payload, total, err, errlen);
+    free(payload);
+    if (rc != 0) {
+        return -1;
+    }
+    uint64_t op = 0, len = 0;
+    char *reply = NULL;
+    if (conn_recv(c, &op, &reply, &len, err, errlen) != 0) {
+        return -1;
+    }
+    if (op != AFC_OP_FILE_OPEN_RESULT || len < 8) {
+        snprintf(err, errlen, "afc: open failed (op 0x%llx len %llu)", (unsigned long long)op,
+                 (unsigned long long)len);
+        free(reply);
+        return -1;
+    }
+    *handle = get_le64((const uint8_t *)reply);
+    free(reply);
+    return 0;
+}
+
+static void afc_close(afc_conn *c, uint64_t handle) {
+    uint8_t payload[8];
+    put_le64(payload, handle);
+    char err[64];
+    (void)conn_send(c, AFC_OP_FILE_CLOSE, payload, sizeof(payload), err, sizeof(err));
+    (void)expect_status(c, err, sizeof(err));
+}
+
+int afc_put(const char *udid, const char *remote_path, const void *data, size_t len, char *err,
+            size_t errlen) {
+    afc_conn c = {0};
+    if (service_open(udid, AFC_SERVICE, &c.session, &c.fd, err, errlen) != 0) {
+        return -1;
+    }
+    int rc = -1;
+    uint64_t handle = 0;
+    if (afc_open(&c, remote_path, AFC_MODE_RW, &handle, err, errlen) != 0) {
+        goto done;
+    }
+    for (size_t off = 0; off < len;) {
+        size_t chunk = len - off;
+        if (chunk > 1 << 20) {
+            chunk = 1 << 20;
+        }
+        char *payload = malloc(8 + chunk);
+        if (payload == NULL) {
+            snprintf(err, errlen, "afc: out of memory");
+            afc_close(&c, handle);
+            goto done;
+        }
+        put_le64((uint8_t *)payload, handle);
+        memcpy(payload + 8, (const char *)data + off, chunk);
+        int wrc = conn_send(&c, AFC_OP_FILE_WRITE, payload, 8 + chunk, err, errlen);
+        free(payload);
+        if (wrc != 0) {
+            afc_close(&c, handle);
+            goto done;
+        }
+        if (expect_status(&c, err, errlen) != 0) {
+            afc_close(&c, handle);
+            goto done;
+        }
+        off += chunk;
+    }
+    afc_close(&c, handle);
+    rc = 0;
+done:
+    if (c.session != NULL) {
+        lockdown_tls_end(c.session);
+    }
+    close(c.fd);
+    return rc;
+}
+
+int afc_get(const char *udid, const char *remote_path, char **out, size_t *out_len, char *err,
+            size_t errlen) {
+    *out = NULL;
+    *out_len = 0;
+    afc_conn c = {0};
+    if (service_open(udid, AFC_SERVICE, &c.session, &c.fd, err, errlen) != 0) {
+        return -1;
+    }
+    int rc = -1;
+    uint64_t handle = 0;
+    if (afc_open(&c, remote_path, AFC_MODE_RDONLY, &handle, err, errlen) != 0) {
+        goto done;
+    }
+    uint8_t payload[16];
+    put_le64(payload, handle);
+    put_le64(payload + 8, 1 << 20);
+    if (conn_send(&c, AFC_OP_FILE_READ, payload, sizeof(payload), err, errlen) != 0) {
+        afc_close(&c, handle);
+        goto done;
+    }
+    uint64_t op = 0, len = 0;
+    char *reply = NULL;
+    if (conn_recv(&c, &op, &reply, &len, err, errlen) != 0) {
+        afc_close(&c, handle);
+        goto done;
+    }
+    if (op != AFC_OP_DATA) {
+        snprintf(err, errlen, "afc: read failed (op 0x%llx)", (unsigned long long)op);
+        free(reply);
+        afc_close(&c, handle);
+        goto done;
+    }
+    *out = reply;
+    *out_len = (size_t)len;
+    afc_close(&c, handle);
+    rc = 0;
+done:
+    if (c.session != NULL) {
+        lockdown_tls_end(c.session);
+    }
+    close(c.fd);
+    return rc;
+}

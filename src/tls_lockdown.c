@@ -526,6 +526,22 @@ int lockdown_tls_roundtrip(void *vctx, const char *body, size_t body_len, char *
     return C11_IOS_OK;
 }
 
+int tls_raw_write(void *vctx, const void *buf, size_t len, char *err, size_t errlen) {
+    if (ssl_write_all((SSLContextRef)vctx, (const uint8_t *)buf, len) != 0) {
+        snprintf(err, errlen, "tls: raw write");
+        return -1;
+    }
+    return 0;
+}
+
+int tls_raw_read_exact(void *vctx, void *buf, size_t len, char *err, size_t errlen) {
+    if (ssl_read_all((SSLContextRef)vctx, (uint8_t *)buf, len) != 0) {
+        snprintf(err, errlen, "tls: raw read");
+        return -1;
+    }
+    return 0;
+}
+
 int lockdown_tls_send(void *vctx, const char *body, size_t body_len, char *err, size_t errlen) {
     SSLContextRef ctx = (SSLContextRef)vctx;
     uint8_t header[4] = {
