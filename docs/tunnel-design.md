@@ -52,3 +52,19 @@ DTX, instruments, installationproxy) sits behind this.
   62078) and returns a plist.
 - `scripts/diff-list.sh` still matches, and a new diff compares the RSD service
   table with the Go implementation.
+
+## Blocker observed on 2026-12-06 (macOS 27.2, iPhone 12 / iOS 27.0.1)
+
+Bonjour finds `ncm._remoted._tcp` and reports `fe80::306f:53ff:fee7:331b`
+on interface index 30 (`anri0`, an Apple relay interface). Connecting to that
+address from C, Python and `nc` fails (`ECONNREFUSED`, and `connectx` says
+`Operation not permitted`); Go's dialer reports a socket that is "not
+connected" on the first read. `ios.FindDeviceInterfaceAddress` from go-ios also
+times out in the same state, although an already established tunnel keeps
+working.
+
+Conclusion: the advertised endpoint is not directly dialable from a normal
+process here. Before implementing QUIC, the discovery step must find the
+device's address on the real USB/NCM interface (or use a supported API such as
+`NWPathMonitor`/`nw_connection` with the interface bound), and the result must
+be verified with a live RSD handshake.

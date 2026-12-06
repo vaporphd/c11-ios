@@ -32,3 +32,8 @@ add_test(NAME abi COMMAND c11-ios-test)
 include(GNUInstallDirs)
 install(TARGETS c11_ios ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(FILES include/c11_ios.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+add_executable(c11-ios-discover tools/discover.c)
+target_link_libraries(c11-ios-discover PRIVATE c11_ios)
+
+add_executable(c11-ios-rsd-probe tools/rsd_probe.c)
