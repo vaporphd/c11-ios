@@ -11,6 +11,15 @@
 #include "apps.h"
 
 int main(int argc, char **argv) {
+    if (argc > 3 && strcmp(argv[1], "--install") == 0) {
+        char ierr[512] = {0};
+        if (apps_install(argv[2], argv[3], ierr, sizeof(ierr)) != 0) {
+            fprintf(stderr, "install: %s\n", ierr);
+            return 1;
+        }
+        printf("installed %s\n", argv[3]);
+        return 0;
+    }
     if (argc > 3 && strcmp(argv[1], "--uninstall") == 0) {
         char uerr[512] = {0};
         if (apps_uninstall(argv[2], argv[3], uerr, sizeof(uerr)) != 0) {

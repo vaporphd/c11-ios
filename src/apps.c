@@ -219,7 +219,7 @@ int service_open(const char *udid, const char *service_name, void **session, int
         pair_record_free(&pr);
         return -1;
     }
-    struct timeval tv = {.tv_sec = 8, .tv_usec = 0};
+    struct timeval tv = {.tv_sec = 60, .tv_usec = 0};
     setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     if (service_ssl) {
@@ -316,6 +316,71 @@ fail:
     }
     close(fd);
     return -1;
+}
+
+int apps_install(const char *udid, const char *remote_path, char *err, size_t errlen) {
+    void *session = NULL;
+    int fd = -1;
+    if (service_open(udid, INSTALLATION_PROXY, &session, &fd, err, errlen) != 0) {
+        return -1;
+    }
+    char body[1024];
+    int n = snprintf(body, sizeof(body),
+                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                     "<plist version=\"1.0\"><dict>"
+                     "<key>Command</key><string>Install</string>"
+                     "<key>ClientOptions</key><dict>"
+                     "<key>PackagePath</key><string>%s</string>"
+                     "</dict>"
+                     "<key>PackagePath</key><string>%s</string>"
+                     "</dict></plist>",
+                     remote_path, remote_path);
+    int rc = -1;
+    if (proxy_send(session, fd, body, (size_t)n, err, errlen) != 0) {
+        goto done;
+    }
+    for (;;) {
+        size_t len = 0;
+        char *reply = proxy_recv(session, fd, &len, err, errlen);
+        if (reply == NULL) {
+            goto done;
+        }
+        CFDataRef d = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)reply, (CFIndex)len);
+        free(reply);
+        CFPropertyListRef p = d ? CFPropertyListCreateWithData(kCFAllocatorDefault, d, 0, NULL, NULL) : NULL;
+        if (d) {
+            CFRelease(d);
+        }
+        if (p == NULL || CFGetTypeID(p) != CFDictionaryGetTypeID()) {
+            if (p) {
+                CFRelease(p);
+            }
+            snprintf(err, errlen, "apps: Install reply is not a plist");
+            goto done;
+        }
+        CFDictionaryRef rep = (CFDictionaryRef)p;
+        char *status = dict_str(rep, "Status");
+        char *error = dict_str(rep, "Error");
+        bool complete = status != NULL && strcmp(status, "Complete") == 0;
+        free(status);
+        if (error != NULL) {
+            snprintf(err, errlen, "apps: Install: %s", error);
+            free(error);
+            CFRelease(p);
+            goto done;
+        }
+        CFRelease(p);
+        if (complete) {
+            rc = 0;
+            break;
+        }
+    }
+done:
+    if (session != NULL) {
+        lockdown_tls_end(session);
+    }
+    close(fd);
+    return rc;
 }
 
 int apps_list(const char *udid, app_entry **out, size_t *count, char *err, size_t errlen) {
