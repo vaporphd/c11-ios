@@ -14,7 +14,7 @@ behaviour are the reference; the code here is written from scratch.
 | M1 | usbmuxd framing, ListDevices, RSD handshake (HTTP/2 + XPC), userspace QUIC tunnel, lockdown/pairing/TLS | in progress — ListDevices and the RSD handshake work against a mock; live RSD is blocked by the relay interface (see docs/tunnel-design.md) |
 | M1-diff | compare list/services with go-ios | list done |
 | M3 | instruments: screenshot, process control, syslog, crash reports | not started |
-| M4 | installationproxy, install/uninstall | list and uninstall work; AFC upload works, read-back and Install still open |
+| M4 | installationproxy, install/uninstall | list, uninstall, AFC read/write (87 KB IPA round trip) and Install all work live |
 | M5 | device process: HID, RTP, HTTP Control API | not started |
 | M6 | WebRTC publisher (libwebrtc) | not started |
 

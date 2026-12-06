@@ -48,3 +48,22 @@ instruments, process control) and for the media path.
 `cmake --install` installs `libc11_ios.a` and `c11_ios.h`.
 `scripts/make-xcframework.sh` builds a universal static library for arm64 +
 x86_64 for Swift/SPM consumers. Go links the static library through cgo.
+
+## AFC framing (2026-12-06)
+
+Response packets put the payload in `entire_length`: `this_length` covers only
+the leading fragment, which is often the 40-byte header alone (a 19-byte file
+read arrives as `entire_length=59, this_length=40`). Reading
+`this_length - 40` bytes leaves the body queued and desynchronises every later
+packet — this was the real cause of the "bad magic" and bogus status errors.
+
+`GET_FILE_INFO` returns a stream of C strings, so `st_size` is followed by a
+decimal string, not a `uint64`.
+
+`FILE_WRITE_OFFSET` (0x28) counts only `handle+offset` in `this_length`
+(56 bytes); the file data follows in the stream. `FILE_READ` (0x0f) takes
+`handle+size`; read until a short packet.
+
+Install is `installation_proxy` `Install` with `ClientOptions` empty and a
+top-level `PackagePath` pointing at a complete file staged with AFC. Partial or
+zero-byte uploads surface as `MissingPackagePath`.
