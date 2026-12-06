@@ -20,6 +20,7 @@
 #define AFC_OP_FILE_OPEN 0xd
 #define AFC_OP_FILE_READ 0xf
 #define AFC_OP_FILE_WRITE 0x10
+#define AFC_OP_FILE_WRITE_OFFSET 0x28
 #define AFC_OP_FILE_CLOSE 0x14
 #define AFC_OP_FILE_OPEN_RESULT 0xe
 
@@ -72,29 +73,30 @@ static int conn_send(afc_conn *c, uint64_t op, const void *payload, uint64_t len
 
 /* conn_send_write mirrors the device expectation for FileRefWrite: the counted
  * packet holds only the 8-byte handle, the data follows it in the stream. */
-static int conn_send_write(afc_conn *c, uint64_t handle, const void *data, size_t len, char *err,
-                           size_t errlen) {
+static int conn_send_write(afc_conn *c, uint64_t handle, uint64_t offset, const void *data,
+                           size_t len, char *err, size_t errlen) {
     uint8_t header[40];
     memcpy(header, "CFA6LPAA", 8);
     put_le64(header + 8, len + 40 + 8);
-    put_le64(header + 16, 40 + 8);
+    put_le64(header + 16, 40 + 16);
     put_le64(header + 24, ++c->pkt);
-    put_le64(header + 32, AFC_OP_FILE_WRITE);
-    uint8_t *packet = malloc(sizeof(header) + 8 + len);
+    put_le64(header + 32, AFC_OP_FILE_WRITE_OFFSET);
+    uint8_t *packet = malloc(sizeof(header) + 16 + len);
     if (packet == NULL) {
         snprintf(err, errlen, "afc: out of memory");
         return -1;
     }
     memcpy(packet, header, sizeof(header));
     put_le64(packet + sizeof(header), handle);
+    put_le64(packet + sizeof(header) + 8, offset);
     if (len > 0) {
-        memcpy(packet + sizeof(header) + 8, data, len);
+        memcpy(packet + sizeof(header) + 16, data, len);
     }
     int rc;
     if (c->session != NULL) {
-        rc = tls_raw_write(c->session, packet, sizeof(header) + 8 + len, err, errlen);
+        rc = tls_raw_write(c->session, packet, sizeof(header) + 16 + len, err, errlen);
     } else {
-        rc = write(c->fd, packet, sizeof(header) + 8 + len) == (ssize_t)(sizeof(header) + 8 + len)
+        rc = write(c->fd, packet, sizeof(header) + 16 + len) == (ssize_t)(sizeof(header) + 16 + len)
                  ? 0
                  : -1;
         if (rc != 0) {
@@ -327,7 +329,7 @@ int afc_put(const char *udid, const char *remote_path, const void *data, size_t 
         if (chunk > 1 << 20) {
             chunk = 1 << 20;
         }
-        int wrc = conn_send_write(&c, handle, (const char *)data + off, chunk, err, errlen);
+        int wrc = conn_send_write(&c, handle, off, (const char *)data + off, chunk, err, errlen);
         if (wrc != 0) {
             afc_close(&c, handle);
             goto done;

@@ -194,8 +194,8 @@ int service_open(const char *udid, const char *service_name, void **session, int
     bool service_ssl = dict_bool((CFDictionaryRef)rplist, "EnableServiceSSL");
     char *service_error = dict_str((CFDictionaryRef)rplist, "Error");
     CFRelease(rplist);
-    lockdown_tls_end(lockdown);
-    close(fd);
+    /* Keep the lockdown session open for the lifetime of the service socket:
+     * the device drops services started on a closed session. */
     if (service_error != NULL) {
         snprintf(err, errlen, "apps: StartService: %s", service_error);
         free(service_error);
@@ -385,8 +385,8 @@ int apps_list(const char *udid, app_entry **out, size_t *count, char *err, size_
     bool service_ssl = dict_bool((CFDictionaryRef)rplist, "EnableServiceSSL");
     char *service_error = dict_str((CFDictionaryRef)rplist, "Error");
     CFRelease(rplist);
-    lockdown_tls_end(lockdown);
-    close(fd);
+    /* Keep the lockdown session open for the lifetime of the service socket:
+     * the device drops services started on a closed session. */
     if (service_error != NULL) {
         snprintf(err, errlen, "apps: StartService: %s", service_error);
         free(service_error);
