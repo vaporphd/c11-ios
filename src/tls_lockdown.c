@@ -476,6 +476,105 @@ static bool plist_bool(const char *payload, const char *key) {
     return result;
 }
 
+int service_tls_begin(int fd, const pair_record *pr, void **ctx_out, char *err, size_t errlen) {
+    *ctx_out = NULL;
+    SSLContextRef ctx = NULL;
+    if (ssl_session(fd, pr, &ctx, err, errlen) != 0) {
+        return C11_IOS_ERR_IO;
+    }
+    *ctx_out = (void *)ctx;
+    return C11_IOS_OK;
+}
+
+int lockdown_tls_begin(int fd, const pair_record *pr, void **ctx_out, char *err, size_t errlen) {
+    *ctx_out = NULL;
+    char body[1024];
+    int n = snprintf(body, sizeof(body),
+                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                     "<plist version=\"1.0\"><dict>"
+                     "<key>Label</key><string>c11-ios</string>"
+                     "<key>ProtocolVersion</key><string>2</string>"
+                     "<key>Request</key><string>StartSession</string>"
+                     "<key>HostID</key><string>%s</string>"
+                     "<key>SystemBUID</key><string>%s</string>"
+                     "</dict></plist>",
+                     pr->host_id, pr->system_buid ? pr->system_buid : "");
+    char *reply = NULL;
+    if (fd_request(fd, body, (size_t)n, &reply, err, errlen) != 0) {
+        return C11_IOS_ERR_PROTOCOL;
+    }
+    bool need_tls = plist_bool(reply, "EnableSessionSSL");
+    free(reply);
+    if (!need_tls) {
+        snprintf(err, errlen, "lockdown: device did not enable TLS");
+        return C11_IOS_ERR_PROTOCOL;
+    }
+    SSLContextRef ctx = NULL;
+    if (ssl_session(fd, pr, &ctx, err, errlen) != 0) {
+        return C11_IOS_ERR_IO;
+    }
+    *ctx_out = (void *)ctx;
+    return C11_IOS_OK;
+}
+
+int lockdown_tls_roundtrip(void *vctx, const char *body, size_t body_len, char **out, char *err,
+                           size_t errlen) {
+    SSLContextRef ctx = (SSLContextRef)vctx;
+    if (tls_request(ctx, body, body_len, out, err, errlen) != 0) {
+        return C11_IOS_ERR_PROTOCOL;
+    }
+    return C11_IOS_OK;
+}
+
+int lockdown_tls_send(void *vctx, const char *body, size_t body_len, char *err, size_t errlen) {
+    SSLContextRef ctx = (SSLContextRef)vctx;
+    uint8_t header[4] = {
+        (uint8_t)(body_len >> 24), (uint8_t)(body_len >> 16),
+        (uint8_t)(body_len >> 8), (uint8_t)body_len,
+    };
+    if (ssl_write_all(ctx, header, sizeof(header)) != 0 ||
+        ssl_write_all(ctx, (const uint8_t *)body, body_len) != 0) {
+        snprintf(err, errlen, "tls: write request");
+        return -1;
+    }
+    return 0;
+}
+
+int lockdown_tls_recv(void *vctx, char **out, size_t *out_len, char *err, size_t errlen) {
+    SSLContextRef ctx = (SSLContextRef)vctx;
+    uint8_t header[4];
+    if (ssl_read_all(ctx, header, sizeof(header)) != 0) {
+        snprintf(err, errlen, "tls: read length");
+        return -1;
+    }
+    uint32_t len = ((uint32_t)header[0] << 24) | ((uint32_t)header[1] << 16) |
+                   ((uint32_t)header[2] << 8) | header[3];
+    if (len == 0 || len > 8 * 1024 * 1024) {
+        snprintf(err, errlen, "tls: bad response length %u", len);
+        return -1;
+    }
+    char *payload = malloc(len + 1);
+    if (payload == NULL) {
+        snprintf(err, errlen, "tls: out of memory");
+        return -1;
+    }
+    if (ssl_read_all(ctx, (uint8_t *)payload, len) != 0) {
+        snprintf(err, errlen, "tls: read payload");
+        free(payload);
+        return -1;
+    }
+    payload[len] = 0;
+    *out = payload;
+    *out_len = len;
+    return 0;
+}
+
+void lockdown_tls_end(void *vctx) {
+    if (vctx != NULL) {
+        CFRelease((SSLContextRef)vctx);
+    }
+}
+
 int lockdown_tls_query(int fd, const pair_record *pr, const char *key, char **out, char *err,
                        size_t errlen) {
     *out = NULL;

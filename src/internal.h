@@ -63,5 +63,16 @@ int lockdown_query(int fd, const char *key, char **out, char *err, size_t errlen
 int lockdown_tls_query(int fd, const pair_record *pr, const char *key, char **out,
                        char *err, size_t errlen);
 
+/* Reusable TLS lockdown session (opaque SSLContextRef). */
+int lockdown_tls_begin(int fd, const pair_record *pr, void **ctx, char *err, size_t errlen);
+/* service_tls_begin runs TLS on a StartService socket (no StartSession). */
+int service_tls_begin(int fd, const pair_record *pr, void **ctx, char *err, size_t errlen);
+int lockdown_tls_roundtrip(void *ctx, const char *body, size_t body_len, char **out, char *err,
+                           size_t errlen);
+void lockdown_tls_end(void *ctx);
+/* Stream-style access for services that send several replies per request. */
+int lockdown_tls_send(void *ctx, const char *body, size_t body_len, char *err, size_t errlen);
+int lockdown_tls_recv(void *ctx, char **out, size_t *out_len, char *err, size_t errlen);
+
 
 #endif /* C11_IOS_INTERNAL_H */

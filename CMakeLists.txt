@@ -13,6 +13,7 @@ add_library(c11_ios STATIC
     src/xpc.c
     src/rsd.c
     src/tls_lockdown.c
+    src/apps.c
 )
 target_include_directories(c11_ios
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -55,3 +56,7 @@ add_test(NAME xpc COMMAND c11-ios-xpc-test)
 add_executable(c11-ios-rsd-test tests/rsd_test.c src/rsd.c src/h2.c src/xpc.c)
 target_include_directories(c11-ios-rsd-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME rsd COMMAND c11-ios-rsd-test)
+
+add_executable(c11-ios-apps tools/apps.c)
+target_include_directories(c11-ios-apps PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-apps PRIVATE c11_ios)
