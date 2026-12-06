@@ -14,6 +14,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "xpc.h"
+
 #define RSD_MAX_SERVICES 512
 #define RSD_NAME_LEN 256
 #define RSD_UDID_LEN 128
@@ -35,6 +37,14 @@ int rsd_handshake_from_fd(int fd, rsd_handshake *out, char *err, size_t errlen);
 /* Same, presenting a specific handshake UUID (needed on remoted's tunnel). */
 int rsd_handshake_from_fd_uuid(int fd, const uint8_t uuid[16], rsd_handshake *out, char *err,
                                size_t errlen);
+
+/* rsd_connection_open performs the HTTP/2 init used by RSD and its services. */
+int rsd_connection_open(int fd, const uint8_t uuid[16], char *err, size_t errlen);
+
+/* rsd_request sends one complete RemoteXPC wrapper frame and returns the first
+ * non-empty dictionary reply. The caller frees reply with xpc_free_message. */
+int rsd_request(int fd, const uint8_t *frame, size_t frame_len, xpc_message *reply, char *err,
+                size_t errlen);
 
 /* Host id (uuid3 of the hostname) and the UUID the host remoted presents. */
 int rsd_default_uuid(uint8_t out[16]);

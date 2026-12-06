@@ -188,9 +188,8 @@ static int send_init_sequence(int fd) {
     return 0;
 }
 
-int rsd_handshake_from_fd_uuid(int fd, const uint8_t uuid[16], rsd_handshake *out, char *err,
-                               size_t errlen) {
-    memset(out, 0, sizeof(*out));
+int rsd_connection_open(int fd, const uint8_t uuid[16], char *err, size_t errlen) {
+    (void)uuid;
     struct timeval tv = {.tv_sec = RSD_READ_TIMEOUT_SEC, .tv_usec = 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
@@ -203,6 +202,44 @@ int rsd_handshake_from_fd_uuid(int fd, const uint8_t uuid[16], rsd_handshake *ou
         return -1;
     }
 
+    uint8_t *frame_buf = malloc(64 * 1024);
+    if (frame_buf == NULL) {
+        snprintf(err, errlen, "rsd: out of memory");
+        return -1;
+    }
+    int rc = -1;
+    for (;;) {
+        h2_frame frame;
+        int r = h2_read_frame(fd, frame_buf, 64 * 1024, &frame);
+        if (r == -1) {
+            snprintf(err, errlen, "rsd: read frame: %s", strerror(errno));
+            break;
+        }
+        if (r == -2) {
+            snprintf(err, errlen, "rsd: malformed frame");
+            break;
+        }
+        if (frame.type == H2_TYPE_SETTINGS && (frame.flags & 0x1) == 0) {
+            (void)h2_write_frame(fd, H2_TYPE_SETTINGS, 0x1, 0, NULL, 0);
+            rc = 0;
+            break;
+        }
+        if (frame.type == H2_TYPE_GOAWAY) {
+            snprintf(err, errlen, "rsd: device sent GOAWAY during init");
+            break;
+        }
+    }
+    free(frame_buf);
+    return rc;
+}
+
+int rsd_request(int fd, const uint8_t *frame, size_t frame_len, xpc_message *reply, char *err,
+                size_t errlen) {
+    if (h2_write_frame(fd, H2_TYPE_DATA, 0, RSD_ROOT_STREAM, frame, (uint32_t)frame_len) != 0) {
+        snprintf(err, errlen, "rsd: send request: %s", strerror(errno));
+        return -1;
+    }
+
     uint8_t *message = malloc(RSD_MAX_MESSAGE);
     uint8_t *frame_buf = malloc(64 * 1024);
     if (message == NULL || frame_buf == NULL) {
@@ -212,120 +249,82 @@ int rsd_handshake_from_fd_uuid(int fd, const uint8_t uuid[16], rsd_handshake *ou
         return -1;
     }
     size_t used = 0;
-    int got_settings = 0;
+    int rc = -1;
     for (;;) {
         h2_frame frame;
-        int rc = h2_read_frame(fd, frame_buf, 64 * 1024, &frame);
-        if (rc == -1) {
-            snprintf(err, errlen, "rsd: read frame: %s", strerror(errno));
-            goto fail;
-        }
-        if (rc == -2) {
-            snprintf(err, errlen, "rsd: malformed frame");
-            goto fail;
-        }
-        if (frame.type == H2_TYPE_SETTINGS && (frame.flags & 0x1) == 0) {
-            (void)h2_write_frame(fd, H2_TYPE_SETTINGS, 0x1, 0, NULL, 0);
-            got_settings = 1;
+        int r = h2_read_frame(fd, frame_buf, 64 * 1024, &frame);
+        if (r == -1) {
+            snprintf(err, errlen, "rsd: read reply: %s", strerror(errno));
             break;
         }
-        if (frame.type == H2_TYPE_GOAWAY) {
-            snprintf(err, errlen, "rsd: device sent GOAWAY");
-            goto fail;
-        }
-    }
-    if (!got_settings) {
-        snprintf(err, errlen, "rsd: no SETTINGS from device");
-        goto fail;
-    }
-
-    /* Announce the peer; the device then pushes its Handshake as DATA. */
-    {
-        uint8_t handshake[512];
-        size_t n = xpc_encode_handshake(handshake, sizeof(handshake), uuid,
-                                        0x0100000000000006ULL);
-        if (n == 0 || h2_write_frame(fd, H2_TYPE_DATA, 0, RSD_ROOT_STREAM, handshake,
-                                     (uint32_t)n) != 0) {
-            snprintf(err, errlen, "rsd: send handshake: %s", strerror(errno));
-            goto fail;
-        }
-    }
-
-    for (;;) {
-        h2_frame frame;
-        int rc = h2_read_frame(fd, frame_buf, 64 * 1024, &frame);
-        if (rc == -1) {
-            snprintf(err, errlen, "rsd: read frame: %s", strerror(errno));
-            goto fail;
-        }
-        if (rc == -2) {
+        if (r == -2) {
             snprintf(err, errlen, "rsd: malformed frame");
-            goto fail;
+            break;
         }
         if (frame.type == H2_TYPE_SETTINGS && (frame.flags & 0x1) == 0) {
             (void)h2_write_frame(fd, H2_TYPE_SETTINGS, 0x1, 0, NULL, 0);
             continue;
         }
-        if (getenv("C11_RSD_DEBUG")) {
-            fprintf(stderr, "rsd: frame type=%u flags=0x%02x stream=%u len=%u\n", frame.type,
-                    frame.flags, frame.stream_id, frame.length);
-        }
         if (frame.type == H2_TYPE_GOAWAY) {
-            if (frame.length >= 8) {
-                uint32_t last = ((uint32_t)frame.payload[0] << 24) |
-                                ((uint32_t)frame.payload[1] << 16) |
-                                ((uint32_t)frame.payload[2] << 8) | frame.payload[3];
-                uint32_t code = ((uint32_t)frame.payload[4] << 24) |
-                                ((uint32_t)frame.payload[5] << 16) |
-                                ((uint32_t)frame.payload[6] << 8) | frame.payload[7];
-                fprintf(stderr, "rsd: GOAWAY last_stream=%u code=%u debug=%.*s\n", last, code,
-                        (int)(frame.length - 8), (const char *)frame.payload + 8);
-            }
             snprintf(err, errlen, "rsd: device sent GOAWAY");
-            goto fail;
+            break;
         }
-        if (frame.type == 3) { /* RST_STREAM */
-            snprintf(err, errlen, "rsd: device reset a stream");
-            goto fail;
+        if (frame.type == 3) {
+            uint32_t code = frame.length >= 4
+                                ? ((uint32_t)frame.payload[0] << 24) |
+                                      ((uint32_t)frame.payload[1] << 16) |
+                                      ((uint32_t)frame.payload[2] << 8) | frame.payload[3]
+                                : 0;
+            snprintf(err, errlen, "rsd: device reset the stream (code %u)", code);
+            break;
         }
         if (frame.type != H2_TYPE_DATA || frame.length == 0) {
             continue;
         }
         if (used + frame.length > RSD_MAX_MESSAGE) {
             snprintf(err, errlen, "rsd: message exceeds %d bytes", RSD_MAX_MESSAGE);
-            goto fail;
+            break;
         }
         memcpy(message + used, frame.payload, frame.length);
         used += frame.length;
 
         xpc_message msg;
         if (xpc_decode_message(message, used, &msg, err, errlen) == 0) {
-            if (getenv("C11_RSD_DEBUG")) {
-                fprintf(stderr, "rsd: message flags=0x%x id=%llu keys=%zu type=%s\n", msg.flags,
-                        (unsigned long long)msg.msg_id,
-                        msg.body ? msg.body->pair_count : 0,
-                        msg.body && xpc_dict_get(msg.body, "MessageType")
-                            ? xpc_as_string(xpc_dict_get(msg.body, "MessageType"))
-                            : "-");
-            }
-            if (msg.body != NULL && msg.body->pair_count > 0 &&
-                xpc_dict_get(msg.body, "MessageType") != NULL) {
-                int status = fill_handshake(&msg, out, err, errlen);
+            if (msg.body == NULL || msg.body->pair_count == 0) {
                 xpc_free_message(&msg);
-                free(message);
-                free(frame_buf);
-                return status;
+                used = 0;
+                continue;
             }
-            xpc_free_message(&msg);
-            used = 0;
-            continue;
+            *reply = msg;
+            rc = 0;
+            break;
         }
         /* The message may span DATA frames; keep reading. */
     }
-fail:
     free(message);
     free(frame_buf);
-    return -1;
+    return rc;
+}
+
+int rsd_handshake_from_fd_uuid(int fd, const uint8_t uuid[16], rsd_handshake *out, char *err,
+                               size_t errlen) {
+    memset(out, 0, sizeof(*out));
+    if (rsd_connection_open(fd, uuid, err, errlen) != 0) {
+        return -1;
+    }
+    uint8_t body[512];
+    size_t body_len = xpc_encode_handshake(body, sizeof(body), uuid, 0x0100000000000006ULL);
+    if (body_len == 0) {
+        snprintf(err, errlen, "rsd: encode handshake");
+        return -1;
+    }
+    xpc_message reply;
+    if (rsd_request(fd, body, body_len, &reply, err, errlen) != 0) {
+        return -1;
+    }
+    int status = fill_handshake(&reply, out, err, errlen);
+    xpc_free_message(&reply);
+    return status;
 }
 
 int rsd_handshake_from_fd(int fd, rsd_handshake *out, char *err, size_t errlen) {

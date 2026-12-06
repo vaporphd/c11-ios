@@ -68,6 +68,10 @@ add_executable(c11-ios-rsd-test tests/rsd_test.c src/rsd.c src/h2.c src/xpc.c sr
 target_include_directories(c11-ios-rsd-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME rsd COMMAND c11-ios-rsd-test)
 
+add_executable(c11-ios-rotate tools/rotate.c)
+target_include_directories(c11-ios-rotate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-rotate PRIVATE c11_ios)
+
 add_executable(c11-ios-apps tools/apps.c)
 target_include_directories(c11-ios-apps PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(c11-ios-apps PRIVATE c11_ios)
