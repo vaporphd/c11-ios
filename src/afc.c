@@ -70,6 +70,35 @@ static int conn_send(afc_conn *c, uint64_t op, const void *payload, uint64_t len
     return 0;
 }
 
+/* conn_send_write mirrors the device expectation for FileRefWrite: the counted
+ * packet holds only the 8-byte handle, the data follows it in the stream. */
+static int conn_send_write(afc_conn *c, uint64_t handle, const void *data, size_t len, char *err,
+                           size_t errlen) {
+    uint8_t header[40];
+    memcpy(header, "CFA6LPAA", 8);
+    put_le64(header + 8, len + 40 + 8);
+    put_le64(header + 16, 40 + 8);
+    put_le64(header + 24, ++c->pkt);
+    put_le64(header + 32, AFC_OP_FILE_WRITE);
+    uint8_t handle_le[8];
+    put_le64(handle_le, handle);
+    if (c->session != NULL) {
+        if (tls_raw_write(c->session, header, sizeof(header), err, errlen) != 0 ||
+            tls_raw_write(c->session, handle_le, sizeof(handle_le), err, errlen) != 0 ||
+            (len > 0 && tls_raw_write(c->session, data, len, err, errlen) != 0)) {
+            return -1;
+        }
+        return 0;
+    }
+    if (write(c->fd, header, sizeof(header)) != (ssize_t)sizeof(header) ||
+        write(c->fd, handle_le, sizeof(handle_le)) != (ssize_t)sizeof(handle_le) ||
+        (len > 0 && write(c->fd, data, len) != (ssize_t)len)) {
+        snprintf(err, errlen, "afc: write packet");
+        return -1;
+    }
+    return 0;
+}
+
 static int conn_recv(afc_conn *c, uint64_t *op, char **payload, uint64_t *len, char *err,
                      size_t errlen) {
     uint8_t header[40];
@@ -152,7 +181,7 @@ static int expect_status(afc_conn *c, char *err, size_t errlen) {
 static int afc_open(afc_conn *c, const char *path, uint64_t mode, uint64_t *handle, char *err,
                     size_t errlen) {
     size_t path_len = strlen(path);
-    size_t total = 8 + path_len;
+    size_t total = 8 + path_len + 1;
     char *payload = calloc(1, total);
     if (payload == NULL) {
         return -1;
@@ -264,16 +293,7 @@ int afc_put(const char *udid, const char *remote_path, const void *data, size_t 
         if (chunk > 1 << 20) {
             chunk = 1 << 20;
         }
-        char *payload = malloc(8 + chunk);
-        if (payload == NULL) {
-            snprintf(err, errlen, "afc: out of memory");
-            afc_close(&c, handle);
-            goto done;
-        }
-        put_le64((uint8_t *)payload, handle);
-        memcpy(payload + 8, (const char *)data + off, chunk);
-        int wrc = conn_send(&c, AFC_OP_FILE_WRITE, payload, 8 + chunk, err, errlen);
-        free(payload);
+        int wrc = conn_send_write(&c, handle, (const char *)data + off, chunk, err, errlen);
         if (wrc != 0) {
             afc_close(&c, handle);
             goto done;
