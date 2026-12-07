@@ -680,6 +680,17 @@ static process_session *device_proc(control_server *s, char *err, size_t errlen)
     return s->proc;
 }
 
+/* Drops the cached process session and opens a new one. The tunnel behind it
+ * can die between calls (device replug, RSD reset), and the first symptom is
+ * EPIPE from a plain request; a fresh handshake heals it. */
+static process_session *device_proc_retry(control_server *s, char *err, size_t errlen) {
+    if (s->proc != NULL) {
+        process_session_close(s->proc);
+        s->proc = NULL;
+    }
+    return device_proc(s, err, errlen);
+}
+
 static int url_decode(const char *src, char *out, size_t outlen) {
     size_t n = 0;
     for (size_t i = 0; src[i] != '\0'; i++) {
@@ -958,6 +969,10 @@ static int process_running(control_server *s, const char *bundle, char *err, siz
     proc_entry *entries = NULL;
     size_t count = 0;
     int rc = proc ? process_session_list(proc, &entries, &count, err, errlen) : -1;
+    if (rc != 0) {
+        proc = device_proc_retry(s, err, errlen);
+        rc = proc ? process_session_list(proc, &entries, &count, err, errlen) : -1;
+    }
     pthread_mutex_unlock(&s->mu);
     if (rc != 0) {
         return -1;
@@ -1002,6 +1017,10 @@ static void handle_app_launch(control_server *s, int fd, const control_request *
     pthread_mutex_lock(&s->mu);
     process_session *proc = device_proc(s, err, sizeof(err));
     int rc = proc ? process_session_launch(proc, bundle, terminate_existing, err, sizeof(err)) : -1;
+    if (rc != 0) {
+        proc = device_proc_retry(s, err, sizeof(err));
+        rc = proc ? process_session_launch(proc, bundle, terminate_existing, err, sizeof(err)) : -1;
+    }
     pthread_mutex_unlock(&s->mu);
     json_free(body);
     if (rc != 0) {
@@ -1022,6 +1041,10 @@ static void handle_app_terminate(control_server *s, int fd, const control_reques
     pthread_mutex_lock(&s->mu);
     process_session *proc = device_proc(s, err, sizeof(err));
     int rc = proc ? process_session_terminate(proc, bundle, err, sizeof(err)) : -1;
+    if (rc != 0) {
+        proc = device_proc_retry(s, err, sizeof(err));
+        rc = proc ? process_session_terminate(proc, bundle, err, sizeof(err)) : -1;
+    }
     pthread_mutex_unlock(&s->mu);
     json_free(body);
     if (rc != 0) {
