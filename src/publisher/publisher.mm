@@ -661,6 +661,11 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
                     candidate:json[@"candidate"]
                        sdpMid:json[@"sdpMid"]
                       mline:(int)[json[@"sdpMLineIndex"] intValue]];
+    } else if ([type isEqualToString:@"viewer_left"]) {
+        /* The daemon saw the viewer's socket close. Closing the peer here frees
+         * its encoder immediately; waiting for ICE to fail takes tens of
+         * seconds and leaks one encoder per viewer session in the meantime. */
+        [self closePeer:viewer];
     }
 }
 
@@ -794,8 +799,10 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 - (void)closePeer:(NSString *)viewer {
     RTCPeerConnection *pc = _peers[viewer];
     if (pc != nil) {
-        [pc close];
+        /* Remove before closing: -close synchronously reports Closed to the
+         * delegate, which must not find the peer again. */
         [_peers removeObjectForKey:viewer];
+        [pc close];
     }
     [_pendingIce removeObjectForKey:viewer];
     pthread_mutex_lock(&_statsMu);
@@ -854,8 +861,29 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 
 - (void)peerConnection:(RTCPeerConnection *)peerConnection
     didChangeConnectionState:(RTCPeerConnectionState)newState {
-    (void)peerConnection;
-    (void)newState;
+    if (newState != RTCPeerConnectionStateFailed &&
+        newState != RTCPeerConnectionStateClosed) {
+        return;
+    }
+    NSString *viewer = objc_getAssociatedObject(peerConnection, &kViewerKey);
+    if (viewer == nil) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    __weak RTCPeerConnection *weakPC = peerConnection;
+    dispatch_async(_queue, ^{
+      C11PublisherImpl *strong = weakSelf;
+      RTCPeerConnection *pc = weakPC;
+      if (strong == nil || pc == nil) {
+          return;
+      }
+      /* A re-offer replaces the connection under the same viewer id; only the
+       * peer the room still owns may be closed here. */
+      if (strong.peers[viewer] != pc) {
+          return;
+      }
+      [strong closePeer:viewer];
+    });
 }
 
 - (void)peerConnection:(RTCPeerConnection *)peerConnection
