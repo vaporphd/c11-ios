@@ -196,6 +196,20 @@ int c11_ios_screenshot(c11_ios *ios, c11_ios_screenshot_session *session, char *
 void c11_ios_screenshot_free(char *png);
 void c11_ios_screenshot_session_close(c11_ios_screenshot_session *session);
 
+/* Installed applications (installation_proxy). Strings are owned by the
+ * array; free with c11_ios_apps_free. */
+typedef struct {
+    const char *bundle_id;
+    const char *name;
+    const char *version;
+} c11_ios_app;
+
+int c11_ios_apps_list(c11_ios *ios, const char *udid, c11_ios_app **out, size_t *count);
+int c11_ios_apps_uninstall(c11_ios *ios, const char *udid, const char *bundle_id);
+/* Installs an IPA already uploaded to the device (see AFC). */
+int c11_ios_apps_install(c11_ios *ios, const char *udid, const char *remote_path);
+void c11_ios_apps_free(c11_ios_app *apps, size_t count);
+
 /* Library version, e.g. "0.1.0". */
 
 const char *c11_ios_version(void);

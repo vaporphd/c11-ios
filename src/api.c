@@ -13,6 +13,7 @@
 #include "ax.h"
 #include "axp.h"
 #include "process.h"
+#include "apps.h"
 #include "crash.h"
 #include "service.h"
 #include "screenshot.h"
@@ -682,6 +683,72 @@ void c11_ios_screenshot_free(char *png) { free(png); }
 
 void c11_ios_screenshot_session_close(c11_ios_screenshot_session *session) {
     screenshot_session_close((screenshot_session *)session);
+}
+
+int c11_ios_apps_list(c11_ios *ios, const char *udid, c11_ios_app **out, size_t *count) {
+    if (ios == NULL || udid == NULL || out == NULL || count == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    *out = NULL;
+    *count = 0;
+    char err[512] = {0};
+    app_entry *entries = NULL;
+    size_t used = 0;
+    if (apps_list(udid, &entries, &used, err, sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    c11_ios_app *view = calloc(used ? used : 1, sizeof(*view));
+    if (view == NULL) {
+        apps_free(entries, used);
+        set_error(ios, "out of memory");
+        return C11_IOS_ERR_IO;
+    }
+    for (size_t i = 0; i < used; i++) {
+        view[i].bundle_id = entries[i].bundle_id;
+        view[i].name = entries[i].name;
+        view[i].version = entries[i].version;
+    }
+    free(entries);
+    *out = view;
+    *count = used;
+    return C11_IOS_OK;
+}
+
+int c11_ios_apps_uninstall(c11_ios *ios, const char *udid, const char *bundle_id) {
+    if (ios == NULL || udid == NULL || bundle_id == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    if (apps_uninstall(udid, bundle_id, err, sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return C11_IOS_OK;
+}
+
+int c11_ios_apps_install(c11_ios *ios, const char *udid, const char *remote_path) {
+    if (ios == NULL || udid == NULL || remote_path == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    if (apps_install(udid, remote_path, err, sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return C11_IOS_OK;
+}
+
+void c11_ios_apps_free(c11_ios_app *apps, size_t count) {
+    if (apps == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        free((char *)apps[i].bundle_id);
+        free((char *)apps[i].name);
+        free((char *)apps[i].version);
+    }
+    free(apps);
 }
 
 int c11_ios_query_device(c11_ios *ios, const char *udid, const char *key,
