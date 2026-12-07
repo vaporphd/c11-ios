@@ -161,12 +161,25 @@ int c11_ios_crash_read(c11_ios *ios, const char *udid, const char *name, char **
 void c11_ios_crash_free_names(char **names, size_t count);
 void c11_ios_crash_free_data(char *data);
 
+/* One native tunnel session, reusable by several services. Services opened on
+ * it leave it alive when they close; the owner closes the tunnel last. */
+typedef struct c11_ios_tunnel c11_ios_tunnel;
+
+int c11_ios_tunnel_open(c11_ios *ios, const char *udid, c11_ios_tunnel **tunnel);
+/* Connects one RSD service and returns its raw descriptor; the caller closes
+ * the descriptor. */
+int c11_ios_tunnel_service(c11_ios *ios, c11_ios_tunnel *tunnel, const char *service, int *fd);
+void c11_ios_tunnel_close(c11_ios_tunnel *tunnel);
+
 /* A raw RSD service connection over the native tunnel. The caller owns the
  * protocol. */
 typedef struct c11_ios_rsd_conn c11_ios_rsd_conn;
 
 int c11_ios_rsd_open(c11_ios *ios, const char *udid, const char *service,
                      c11_ios_rsd_conn **conn);
+/* Same over an existing tunnel; closing the connection leaves the tunnel. */
+int c11_ios_rsd_open_on_tunnel(c11_ios *ios, c11_ios_tunnel *tunnel, const char *service,
+                               c11_ios_rsd_conn **conn);
 /* The socket descriptor; owned by the connection, valid until close. */
 int c11_ios_rsd_fd(c11_ios *ios, c11_ios_rsd_conn *conn);
 void c11_ios_rsd_close(c11_ios_rsd_conn *conn);
@@ -222,6 +235,9 @@ enum {
 };
 
 int c11_ios_hid_session_open(c11_ios *ios, const char *udid, c11_ios_hid_session **session);
+/* Opens HID on an existing tunnel; the session does not close the tunnel. */
+int c11_ios_hid_session_open_on_tunnel(c11_ios *ios, c11_ios_tunnel *tunnel,
+                                       c11_ios_hid_session **session);
 void c11_ios_hid_session_close(c11_ios_hid_session *session);
 int c11_ios_hid_touch(c11_ios *ios, c11_ios_hid_session *session, int type, uint16_t x,
                       uint16_t y);

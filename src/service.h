@@ -12,10 +12,16 @@
 
 #include <stddef.h>
 
+#include "tunnel.h"
+
 typedef struct rsd_service_conn rsd_service_conn;
 
 rsd_service_conn *rsd_service_open(const char *udid, const char *service, char *err,
                                    size_t errlen);
+
+/* Same, over a tunnel the caller owns; closing the service leaves it open. */
+rsd_service_conn *rsd_service_open_on_tunnel(tunnel_session *tunnel, const char *service,
+                                             char *err, size_t errlen);
 int rsd_service_fd(const rsd_service_conn *conn);
 void rsd_service_close(rsd_service_conn *conn);
 

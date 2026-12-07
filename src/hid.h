@@ -14,9 +14,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "tunnel.h"
+
 typedef struct hid_session hid_session;
 
 hid_session *hid_session_open(const char *udid, char *err, size_t errlen);
+
+/* Opens the HID surfaces over a tunnel the caller owns. */
+hid_session *hid_session_open_on_tunnel(tunnel_session *tunnel, char *err, size_t errlen);
 void hid_session_close(hid_session *session);
 
 /* type: 0 contact, 1 release, 2 tap. Coordinates are 0..65535. */
