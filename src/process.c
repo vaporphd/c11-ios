@@ -245,7 +245,13 @@ static int find_pid(process_session *session, const char *bundle_id, int64_t *pi
     snprintf(bundle_dir, sizeof(bundle_dir), "/%s.app/", short_name);
     int found = 0;
     for (size_t i = 0; i < count; i++) {
-        if (entries[i].path != NULL && strstr(entries[i].path, bundle_dir) != NULL) {
+        int hit = entries[i].path != NULL && strstr(entries[i].path, bundle_dir) != NULL;
+        /* listprocesses does not always report a bundle path; the executable
+         * name still identifies the app. */
+        if (!hit && entries[i].name != NULL && strcasecmp(entries[i].name, short_name) == 0) {
+            hit = 1;
+        }
+        if (hit) {
             *pid = entries[i].pid;
             found = 1;
             break;
