@@ -122,7 +122,31 @@ int c11_ios_axp_session_tree(c11_ios *ios, c11_ios_axp_session *session, size_t 
                              c11_ios_axp_cb cb, void *ctx);
 void c11_ios_axp_session_close(c11_ios_axp_session *session);
 
+/* One running process, as CoreDevice's appservice reports it. Strings are
+ * owned by the returned array; free with c11_ios_processes_free. */
+typedef struct {
+    int64_t pid;
+    const char *name;
+    const char *path;
+} c11_ios_process;
+
+/* A persistent appservice connection for process control. Calls are
+ * synchronous and not safe for concurrent use. */
+typedef struct c11_ios_process_session c11_ios_process_session;
+
+int c11_ios_process_session_open(c11_ios *ios, const char *udid,
+                                 c11_ios_process_session **session);
+int c11_ios_process_list(c11_ios *ios, c11_ios_process_session *session,
+                         c11_ios_process **out, size_t *count);
+int c11_ios_process_launch(c11_ios *ios, c11_ios_process_session *session,
+                           const char *bundle_id, int terminate_existing);
+int c11_ios_process_terminate(c11_ios *ios, c11_ios_process_session *session,
+                              const char *bundle_id);
+void c11_ios_process_session_close(c11_ios_process_session *session);
+void c11_ios_processes_free(c11_ios_process *processes, size_t count);
+
 /* Library version, e.g. "0.1.0". */
+
 const char *c11_ios_version(void);
 
 #ifdef __cplusplus

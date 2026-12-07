@@ -53,8 +53,9 @@ static void write_version(xpc_writer *w) {
     xpcw_dict_close(w, version);
 }
 
-int coredevice_invoke(int fd, const char *feature, const char *action,
-                      coredevice_input_fn input, xpc_message *reply, char *err, size_t errlen) {
+static int invoke_common(int fd, const char *feature, const char *action,
+                         coredevice_input_ctx_fn input, void *ctx, xpc_message *reply, char *err,
+                         size_t errlen) {
     char device_id[37], invocation_id[37];
     coredevice_uuid(device_id);
     coredevice_uuid(invocation_id);
@@ -82,7 +83,7 @@ int coredevice_invoke(int fd, const char *feature, const char *action,
     xpcw_empty_dict(&w);
     xpcw_key(&w, "CoreDevice.input");
     if (input != NULL) {
-        input(&w);
+        input(&w, ctx);
     } else {
         xpcw_empty_dict(&w);
     }
@@ -101,6 +102,22 @@ int coredevice_invoke(int fd, const char *feature, const char *action,
         return -1;
     }
     return rsd_request(fd, frame, frame_len, reply, err, errlen);
+}
+
+static void plain_input(xpc_writer *w, void *ctx) {
+    ((coredevice_input_fn)ctx)(w);
+}
+
+int coredevice_invoke(int fd, const char *feature, const char *action,
+                      coredevice_input_fn input, xpc_message *reply, char *err, size_t errlen) {
+    return invoke_common(fd, feature, action, input ? plain_input : NULL, (void *)input, reply, err,
+                         errlen);
+}
+
+int coredevice_invoke_ctx(int fd, const char *feature, const char *action,
+                          coredevice_input_ctx_fn input, void *ctx, xpc_message *reply, char *err,
+                          size_t errlen) {
+    return invoke_common(fd, feature, action, input, ctx, reply, err, errlen);
 }
 
 const xpc_value *coredevice_output(const xpc_message *reply) {

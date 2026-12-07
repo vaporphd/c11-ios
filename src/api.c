@@ -12,6 +12,7 @@
 
 #include "ax.h"
 #include "axp.h"
+#include "process.h"
 #include "internal.h"
 
 struct c11_ios {
@@ -406,6 +407,96 @@ int c11_ios_axp_session_tree(c11_ios *ios, c11_ios_axp_session *session, size_t 
 
 void c11_ios_axp_session_close(c11_ios_axp_session *session) {
     axp_session_close((axp_session *)session);
+}
+
+int c11_ios_process_session_open(c11_ios *ios, const char *udid,
+                                 c11_ios_process_session **session) {
+    if (ios == NULL || udid == NULL || session == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    *session = NULL;
+    char err[512] = {0};
+    process_session *opened = process_session_open(udid, err, sizeof(err));
+    if (opened == NULL) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    *session = (c11_ios_process_session *)opened;
+    return C11_IOS_OK;
+}
+
+int c11_ios_process_list(c11_ios *ios, c11_ios_process_session *session,
+                         c11_ios_process **out, size_t *count) {
+    if (ios == NULL || session == NULL || out == NULL || count == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    *out = NULL;
+    *count = 0;
+    proc_entry *entries = NULL;
+    size_t used = 0;
+    char err[512] = {0};
+    if (process_session_list((process_session *)session, &entries, &used, err, sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    c11_ios_process *view = calloc(used ? used : 1, sizeof(*view));
+    if (view == NULL) {
+        proc_entries_free(entries, used);
+        set_error(ios, "out of memory");
+        return C11_IOS_ERR_IO;
+    }
+    for (size_t i = 0; i < used; i++) {
+        view[i].pid = entries[i].pid;
+        view[i].name = entries[i].name;
+        view[i].path = entries[i].path;
+    }
+    /* The strings now belong to the view; release only the array. */
+    free(entries);
+    *out = view;
+    *count = used;
+    return C11_IOS_OK;
+}
+
+int c11_ios_process_launch(c11_ios *ios, c11_ios_process_session *session,
+                           const char *bundle_id, int terminate_existing) {
+    if (ios == NULL || session == NULL || bundle_id == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    if (process_session_launch((process_session *)session, bundle_id, terminate_existing, err,
+                               sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return C11_IOS_OK;
+}
+
+int c11_ios_process_terminate(c11_ios *ios, c11_ios_process_session *session,
+                              const char *bundle_id) {
+    if (ios == NULL || session == NULL || bundle_id == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    if (process_session_terminate((process_session *)session, bundle_id, err, sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return C11_IOS_OK;
+}
+
+void c11_ios_process_session_close(c11_ios_process_session *session) {
+    process_session_close((process_session *)session);
+}
+
+void c11_ios_processes_free(c11_ios_process *processes, size_t count) {
+    if (processes == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        free((char *)processes[i].name);
+        free((char *)processes[i].path);
+    }
+    free(processes);
 }
 
 int c11_ios_query_device(c11_ios *ios, const char *udid, const char *key,

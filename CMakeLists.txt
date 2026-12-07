@@ -23,6 +23,7 @@ add_library(c11_ios STATIC
     src/dtx.c
     src/ax.c
     src/axp.c
+    src/process.c
 )
 target_include_directories(c11_ios
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
