@@ -23,6 +23,8 @@
 #include "syslog.h"
 #include "internal.h"
 
+#include <signal.h>
+
 struct c11_ios {
     dispatch_queue_t queue;
     pthread_mutex_t mu;
@@ -39,6 +41,13 @@ static void set_error(c11_ios *ios, const char *msg) {
     pthread_mutex_lock(&ios->mu);
     snprintf(ios->error, sizeof(ios->error), "%s", msg ? msg : "");
     pthread_mutex_unlock(&ios->mu);
+}
+
+/* Shared by modules that report through c11_ios_last_error. */
+void api_set_error(c11_ios *ios, const char *msg) {
+    if (ios != NULL) {
+        set_error(ios, msg);
+    }
 }
 
 static void run_list(void *arg) {
@@ -80,6 +89,9 @@ static void run_list(void *arg) {
 }
 
 c11_ios *c11_ios_create(void) {
+    /* A service stream whose peer disappears must return an error, not kill
+     * the process: writes to a closed tunnel socket raise SIGPIPE. */
+    signal(SIGPIPE, SIG_IGN);
     c11_ios *ios = calloc(1, sizeof(*ios));
     if (ios == NULL) {
         return NULL;

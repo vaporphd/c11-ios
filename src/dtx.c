@@ -913,6 +913,8 @@ dtx_conn *dtx_connect(const char *host, int port, int checkin, char *err, size_t
         close(fd);
         return NULL;
     }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     struct timeval tv = {.tv_sec = 30, .tv_usec = 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));

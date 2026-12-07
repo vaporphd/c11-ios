@@ -13,6 +13,9 @@
 
 #include "c11_ios.h"
 
+/* api_set_error publishes a message through c11_ios_last_error. */
+void api_set_error(c11_ios *ios, const char *msg);
+
 /* usbmuxd framing: 16-byte header + plist payload. */
 enum {
     USBMUXD_PROTOCOL_VERSION = 1,

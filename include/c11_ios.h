@@ -186,6 +186,30 @@ int c11_ios_service_stream_write(c11_ios *ios, c11_ios_service_stream *stream, c
 int c11_ios_service_stream_shutdown(c11_ios *ios, c11_ios_service_stream *stream);
 void c11_ios_service_stream_close(c11_ios_service_stream *stream);
 
+/* CoreDeviceProxy packet tunnel. It carries bare IPv6 packets between the
+ * host and the device; only UDP is implemented, because every other service
+ * goes over RSD. This is the media path: the screen stream arrives on a UDP
+ * port the device is told in the start request. */
+typedef struct c11_ios_ustun c11_ios_ustun;
+typedef struct c11_ios_udp c11_ios_udp;
+
+int c11_ios_ustun_open(c11_ios *ios, const char *udid, c11_ios_ustun **tun);
+/* Addresses as the device reports them (usable in the display start request). */
+const char *c11_ios_ustun_client_addr(c11_ios_ustun *tun);
+const char *c11_ios_ustun_server_addr(c11_ios_ustun *tun);
+void c11_ios_ustun_close(c11_ios_ustun *tun);
+
+/* Binds a local UDP port on the tunnel; 0 picks a free one. */
+int c11_ios_ustun_udp_open(c11_ios_ustun *tun, uint16_t port, c11_ios_udp **sock);
+uint16_t c11_ios_ustun_udp_port(c11_ios_udp *sock);
+/* Returns 0 with one datagram, 1 on timeout, -1 when the tunnel is closed. */
+int c11_ios_ustun_udp_recv(c11_ios_udp *sock, void *buf, size_t cap, size_t *got,
+                           int timeout_ms);
+int c11_ios_ustun_udp_send(c11_ios_udp *sock, const void *buf, size_t len, const char *dst,
+                           uint16_t dst_port);
+uint64_t c11_ios_ustun_udp_drops(c11_ios_udp *sock);
+void c11_ios_ustun_udp_close(c11_ios_udp *sock);
+
 /* A PNG capture session through screenservice. */
 typedef struct c11_ios_screenshot_session c11_ios_screenshot_session;
 

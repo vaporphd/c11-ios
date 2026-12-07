@@ -30,6 +30,9 @@ static int connect_host(const char *host, int port) {
         close(fd);
         return -1;
     }
+    int one = 1;
+    /* A peer that vanishes mid-write must surface as an error, not SIGPIPE. */
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     return fd;
 }
 
