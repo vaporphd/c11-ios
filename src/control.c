@@ -983,6 +983,12 @@ static int process_running(control_server *s, const char *bundle, char *err, siz
             running = 1;
             break;
         }
+        /* The device sometimes reports the process name without a bundle
+         * path (the listprocesses reply keeps only the executable name). */
+        if (entries[i].name != NULL && strcasecmp(entries[i].name, shortname) == 0) {
+            running = 1;
+            break;
+        }
     }
     proc_entries_free(entries, count);
     return running;
