@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "c11_ios.h"
 
@@ -44,6 +45,9 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (getenv("C11_HID_DEBUG")) {
+        fprintf(stderr, "session=%p ios=%p\n", (void *)session, (void *)ios);
+    }
     int rc = C11_IOS_ERR_INVALID;
     if (strcmp(cmd, "touch") == 0 && argc == 6) {
         int type = C11_IOS_TOUCH_TAP;
@@ -54,8 +58,17 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[3], "tap") != 0) {
             return usage();
         }
-        rc = c11_ios_hid_touch(ios, session, type, (uint16_t)atoi(argv[4]),
-                               (uint16_t)atoi(argv[5]));
+        int repeat = getenv("C11_HID_REPEAT") ? atoi(getenv("C11_HID_REPEAT")) : 1;
+        for (int i = 0; i < repeat; i++) {
+            rc = c11_ios_hid_touch(ios, session, type, (uint16_t)atoi(argv[4]),
+                                   (uint16_t)atoi(argv[5]));
+            if (rc != C11_IOS_OK) {
+                break;
+            }
+            if (repeat > 1) {
+                usleep(300 * 1000);
+            }
+        }
     } else if (strcmp(cmd, "button") == 0 && (argc == 4 || argc == 5)) {
         const char *state = argc == 5 ? argv[4] : "press";
         rc = c11_ios_hid_button(ios, session, argv[3], state);
@@ -77,7 +90,7 @@ int main(int argc, char **argv) {
     }
 
     if (rc != C11_IOS_OK) {
-        fprintf(stderr, "%s: %s\n", cmd, c11_ios_last_error(ios));
+        fprintf(stderr, "%s: rc=%d %s\n", cmd, (int)rc, c11_ios_last_error(ios));
     } else {
         printf("%s ok\n", cmd);
     }

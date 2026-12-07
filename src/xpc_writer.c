@@ -11,6 +11,7 @@
 #define XPC_TYPE_BOOL 0x00002000u
 #define XPC_TYPE_INT64 0x00003000u
 #define XPC_TYPE_UINT64 0x00004000u
+#define XPC_TYPE_DOUBLE 0x00005000u
 #define XPC_TYPE_STRING 0x00009000u
 #define XPC_TYPE_UUID 0x0000a000u
 #define XPC_TYPE_ARRAY 0x0000e000u
@@ -90,6 +91,13 @@ void xpcw_string(xpc_writer *w, const char *s) {
 void xpcw_uint64(xpc_writer *w, uint64_t value) {
     xpcw_u32(w, XPC_TYPE_UINT64);
     xpcw_u64(w, value);
+}
+
+void xpcw_double(xpc_writer *w, double value) {
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    xpcw_u32(w, XPC_TYPE_DOUBLE);
+    xpcw_u64(w, bits);
 }
 
 void xpcw_int64(xpc_writer *w, int64_t value) {

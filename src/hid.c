@@ -38,7 +38,13 @@ struct hid_session {
     pthread_mutex_t mu;
     uint64_t touch_ts;
     uint64_t msg_id;
+    int touching;
+    int warmed;
 };
+
+static int reconnect_locked(hid_session *s, char *err, size_t errlen);
+static int send_digitizer(hid_session *s, double x, double y, int event, char *err,
+                          size_t errlen);
 
 static uint64_t now_ns(void) {
     struct timespec ts;
@@ -355,6 +361,74 @@ static int send_button_event(hid_session *s, const named_button *b, int state, c
     return send_frame(s, s->indigo_fd, body, w.len, err, errlen);
 }
 
+static int send_digitizer(hid_session *s, double x, double y, int event, char *err,
+                          size_t errlen) {
+    uint8_t body[1024];
+    xpc_writer w;
+    xpcw_init(&w, body, sizeof(body));
+    xpcw_payload_header(&w);
+    xpc_dict_token root, payload, point;
+    xpcw_dict_open(&w, 3, &root);
+    xpcw_key(&w, "messageType");
+    xpcw_string(&w, "IndigoDigitizerEvent");
+    xpcw_key(&w, "payload");
+    xpcw_dict_open(&w, 4, &payload);
+    xpcw_key(&w, "pointOne");
+    xpcw_dict_open(&w, 2, &point);
+    xpcw_key(&w, "x");
+    xpcw_double(&w, x);
+    xpcw_key(&w, "y");
+    xpcw_double(&w, y);
+    xpcw_dict_close(&w, point);
+    xpcw_key(&w, "eventType");
+    xpcw_uint64(&w, (uint64_t)event);
+    xpcw_key(&w, "edge");
+    xpcw_uint64(&w, 0);
+    xpcw_key(&w, "target");
+    xpcw_uint64(&w, 0);
+    xpcw_dict_close(&w, payload);
+    xpcw_key(&w, "featureIdentifier");
+    xpcw_string(&w, "com.apple.coredevice.feature.remote.hid.digitizer");
+    xpcw_dict_close(&w, root);
+    if (!w.ok) {
+        snprintf(err, errlen, "hid: digitizer request too large");
+        return -1;
+    }
+    if (getenv("C11_HID_DEBUG")) {
+        fprintf(stderr, "hid: digitizer event=%d x=%.6f y=%.6f len=%zu\n", event, x, y, w.len);
+        for (size_t i = 0; i < w.len; i++) {
+            fprintf(stderr, "%02x", body[i]);
+        }
+        fprintf(stderr, "\n");
+    }
+    return send_frame(s, s->indigo_fd, body, w.len, err, errlen);
+}
+
+/* The universal touchscreen surface is not authenticated while the media
+ * stream is owned by another session, but the Indigo digitizer accepts taps
+ * unconditionally. 0 = start, 1 = position, 2 = end. */
+static int touch_event_locked(hid_session *s, int type, uint16_t x, uint16_t y, char *err,
+                              size_t errlen) {
+    double fx = (double)x / 65535.0;
+    double fy = (double)y / 65535.0;
+    int event;
+    if (type == 0) {
+        event = s->touching ? 1 : 0;
+        s->touching = 1;
+    } else {
+        event = 2;
+        s->touching = 0;
+    }
+    int rc = send_digitizer(s, fx, fy, event, err, errlen);
+    if (rc != 0) {
+        if (reconnect_locked(s, err, errlen) != 0) {
+            return -1;
+        }
+        rc = send_digitizer(s, fx, fy, event, err, errlen);
+    }
+    return rc;
+}
+
 /* Rebuild both service connections after a broken send. Caller holds mu. */
 static int reconnect_locked(hid_session *s, char *err, size_t errlen) {
     if (s->uni_fd >= 0) {
@@ -384,20 +458,21 @@ int hid_session_touch(hid_session *s, int type, uint16_t x, uint16_t y, char *er
         return -1;
     }
     pthread_mutex_lock(&s->mu);
-    s->touch_ts++;
-    uint64_t ts = (now_ns() & ((1ull << 48) - 1)) + s->touch_ts;
-    uint8_t report[58];
-    int rc = -1;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        hid_touchscreen_report(report, type != 1, x, y, ts);
-        rc = send_universal(s, report, sizeof(report), TOUCHSCREEN_SERVICE_ID, err, errlen);
-        if (rc == 0) {
-            break;
+    if (!s->warmed) {
+        /* dtuhidd drops the first digitizer gesture after a connection; an
+         * end event without a start is ignored and burns that slot. Send it
+         * lazily so the service is fully initialized first. */
+        char ignored[128] = {0};
+        int wr = send_digitizer(s, 0.5, 0.5, 0, ignored, sizeof(ignored));
+        usleep(60 * 1000);
+        int we = send_digitizer(s, 0.5, 0.5, 2, ignored, sizeof(ignored));
+        if (getenv("C11_HID_DEBUG")) {
+            fprintf(stderr, "hid: warmup start=%d end=%d (%s)\n", wr, we, ignored);
         }
-        if (attempt == 0 && reconnect_locked(s, err, errlen) != 0) {
-            break;
-        }
+        usleep(1000 * 1000);
+        s->warmed = 1;
     }
+    int rc = touch_event_locked(s, type == 1 ? 1 : 0, x, y, err, errlen);
     pthread_mutex_unlock(&s->mu);
     if (rc != 0) {
         return -1;
@@ -405,9 +480,7 @@ int hid_session_touch(hid_session *s, int type, uint16_t x, uint16_t y, char *er
     if (type == 2) {
         usleep(60 * 1000);
         pthread_mutex_lock(&s->mu);
-        ts = (now_ns() & ((1ull << 48) - 1)) + (++s->touch_ts);
-        hid_touchscreen_report(report, 0, x, y, ts);
-        rc = send_universal(s, report, sizeof(report), TOUCHSCREEN_SERVICE_ID, err, errlen);
+        rc = touch_event_locked(s, 1, x, y, err, errlen);
         pthread_mutex_unlock(&s->mu);
     }
     return rc;

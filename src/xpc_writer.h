@@ -37,6 +37,7 @@ void xpcw_u64(xpc_writer *w, uint64_t v);
 void xpcw_key(xpc_writer *w, const char *key);
 void xpcw_string(xpc_writer *w, const char *s);
 void xpcw_uint64(xpc_writer *w, uint64_t value);
+void xpcw_double(xpc_writer *w, double value);
 void xpcw_int64(xpc_writer *w, int64_t value);
 void xpcw_bool(xpc_writer *w, int value);
 void xpcw_empty_dict(xpc_writer *w);
