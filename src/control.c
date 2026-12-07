@@ -392,6 +392,11 @@ static void handle_key(control_server *s, int fd, const control_request *req) {
         return;
     }
     const json_value *usages = json_get(body, "usages");
+    if (usages != NULL && usages->type == JSON_NULL) {
+        /* An empty key set is how a client releases every held key; accept
+         * both [] and null for it. */
+        usages = NULL;
+    }
     if (usages != NULL && usages->type != JSON_ARRAY) {
         json_free(body);
         send_error(fd, 400, "usages must be an array");

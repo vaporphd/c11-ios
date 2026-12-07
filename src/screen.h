@@ -47,6 +47,7 @@ struct c11_ios_screen {
     int started;
     int stop;
     int alive;
+    int want_key;
     char err[256];
     char reason[160];
 

@@ -406,6 +406,11 @@ static void *screen_thread(void *arg) {
                                           : 1) *
                                  1000;
         }
+        if (__atomic_exchange_n(&screen->want_key, 0, __ATOMIC_RELAXED)) {
+            if (send_rtcp(screen, pli, sizeof(pli)) == 0) {
+                screen->pli_sent++;
+            }
+        }
         if (now >= next_pli_check) {
             /* The device never sends periodic IDRs; a viewer that joined late
              * needs one, and without a keyframe the stream is a black screen. */
@@ -554,12 +559,10 @@ int c11_ios_screen_request_keyframe(c11_ios_screen *screen) {
     if (screen == NULL) {
         return C11_IOS_ERR_INVALID;
     }
-    uint8_t pli[12];
-    screen_build_pli(pli, screen->cfg.host_ssrc, screen->cfg.device_ssrc);
-    if (send_rtcp(screen, pli, sizeof(pli)) != 0) {
-        return C11_IOS_ERR_IO;
-    }
-    screen->pli_sent++;
+    /* No I/O here: the caller may hold the device's screen mutex, and a write
+     * to a wedged tunnel would block /health and the restart watchdog with it.
+     * The reader thread sends the PLI on its next tick. */
+    __atomic_store_n(&screen->want_key, 1, __ATOMIC_RELAXED);
     return C11_IOS_OK;
 }
 
