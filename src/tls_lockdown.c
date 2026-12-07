@@ -15,6 +15,9 @@
 #include <CoreFoundation/CoreFoundation.h>
 
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +29,27 @@
 typedef struct {
     int fd;
 } io_ref;
+
+/* SecureTransport is not thread-safe: a read and a write on the same context
+ * from different goroutines corrupt it (observed as SIGTRAP inside SSLRead).
+ * Every SSL call takes this lock, and the socket is non-blocking so a waiting
+ * reader never holds the lock while the peer is quiet. */
+typedef struct {
+    SSLContextRef ssl;
+    int fd;
+    pthread_mutex_t lock;
+} tls_ctx;
+
+static int wait_fd(int fd, short events) {
+    struct pollfd p = {.fd = fd, .events = events};
+    for (;;) {
+        int r = poll(&p, 1, -1);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        return r;
+    }
+}
 
 static OSStatus ssl_read(SSLConnectionRef conn, void *data, size_t *len) {
     io_ref *io = (io_ref *)conn;
@@ -240,7 +264,7 @@ static SecIdentityRef identity_from_pair(const pair_record *pr) {
     return identity;
 }
 
-static int ssl_session(int fd, const pair_record *pr, SSLContextRef *out, char *err, size_t errlen) {
+static int ssl_session(int fd, const pair_record *pr, tls_ctx **out, char *err, size_t errlen) {
     SecIdentityRef identity = identity_from_pair(pr);
     if (identity == NULL) {
         snprintf(err, errlen, "tls: cannot build identity from pair record");
@@ -262,6 +286,12 @@ static int ssl_session(int fd, const pair_record *pr, SSLContextRef *out, char *
         return -1;
     }
     io->fd = fd;
+    /* A blocking read inside SSLRead would hold the context lock and starve
+     * the writer on the same tunnel. */
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
     SSLSetIOFuncs(ctx, ssl_read, ssl_write);
     SSLSetConnection(ctx, (SSLConnectionRef)io);
     CFArrayRef certs = CFArrayCreate(kCFAllocatorDefault, (const void **)&identity, 1,
@@ -302,7 +332,11 @@ static int ssl_session(int fd, const pair_record *pr, SSLContextRef *out, char *
         if (status == noErr) {
             break;
         }
-        if (status == errSSLServerAuthCompleted || status == errSSLWouldBlock) {
+        if (status == errSSLServerAuthCompleted) {
+            continue;
+        }
+        if (status == errSSLWouldBlock) {
+            wait_fd(fd, POLLIN);
             continue;
         }
         snprintf(err, errlen, "tls: handshake failed (%d)", (int)status);
@@ -311,50 +345,71 @@ static int ssl_session(int fd, const pair_record *pr, SSLContextRef *out, char *
         free(io);
         return -1;
     }
-    *out = ctx;
+    tls_ctx *t = calloc(1, sizeof(*t));
+    if (t == NULL) {
+        SSLClose(ctx);
+        CFRelease(ctx);
+        free(io);
+        snprintf(err, errlen, "tls: out of memory");
+        return -1;
+    }
+    t->ssl = ctx;
+    t->fd = fd;
+    pthread_mutex_init(&t->lock, NULL);
+    *out = t;
     return 0;
 }
 
-static int ssl_write_all(SSLContextRef ctx, const uint8_t *buf, size_t len) {
+static int ssl_write_all(tls_ctx *t, const uint8_t *buf, size_t len) {
     while (len > 0) {
         size_t n = len;
-        OSStatus status = SSLWrite(ctx, buf, len, &n);
-        if (status == errSSLWouldBlock) {
+        pthread_mutex_lock(&t->lock);
+        OSStatus status = SSLWrite(t->ssl, buf, len, &n);
+        pthread_mutex_unlock(&t->lock);
+        if (n > 0) {
+            buf += n;
+            len -= n;
+        }
+        if (status == noErr) {
             continue;
         }
-        if (status != noErr) {
-            return -1;
+        if (status == errSSLWouldBlock) {
+            wait_fd(t->fd, POLLOUT);
+            continue;
         }
-        buf += n;
-        len -= n;
+        return -1;
     }
     return 0;
 }
 
-static int ssl_read_all(SSLContextRef ctx, uint8_t *buf, size_t len) {
+static int ssl_read_all(tls_ctx *t, uint8_t *buf, size_t len) {
     while (len > 0) {
-        size_t want = len;
-        size_t n = want;
-        OSStatus status = SSLRead(ctx, buf, want, &n);
-        if (status == errSSLWouldBlock) {
+        size_t n = len;
+        pthread_mutex_lock(&t->lock);
+        OSStatus status = SSLRead(t->ssl, buf, len, &n);
+        pthread_mutex_unlock(&t->lock);
+        if (n > 0) {
+            buf += n;
+            len -= n;
+        }
+        if (status == noErr) {
             continue;
         }
-        if (n == 0 && status != noErr && status != errSSLWouldBlock) {
-            return -1;
-        }
-        if (n == 0) {
-            if (status == noErr || status == errSSLWouldBlock) {
-                continue;
+        if (status == errSSLWouldBlock) {
+            if (n == 0) {
+                wait_fd(t->fd, POLLIN);
             }
-            return -1;
+            continue;
         }
-        buf += n;
-        len -= n;
+        if (getenv("C11_TLS_DEBUG")) {
+            fprintf(stderr, "tls: read failed status=%d n=%zu errno=%d\n", (int)status, n, errno);
+        }
+        return -1;
     }
     return 0;
 }
 
-static int tls_request(SSLContextRef ctx, const char *body, size_t body_len, char **out,
+static int tls_request(tls_ctx *ctx, const char *body, size_t body_len, char **out,
                        char *err, size_t errlen) {
     uint8_t header[4] = {
         (uint8_t)(body_len >> 24), (uint8_t)(body_len >> 16),
@@ -499,7 +554,7 @@ static bool plist_bool(const char *payload, const char *key) {
 
 int service_tls_begin(int fd, const pair_record *pr, void **ctx_out, char *err, size_t errlen) {
     *ctx_out = NULL;
-    SSLContextRef ctx = NULL;
+    tls_ctx *ctx = NULL;
     if (ssl_session(fd, pr, &ctx, err, errlen) != 0) {
         return C11_IOS_ERR_IO;
     }
@@ -530,7 +585,7 @@ int lockdown_tls_begin(int fd, const pair_record *pr, void **ctx_out, char *err,
         snprintf(err, errlen, "lockdown: device did not enable TLS");
         return C11_IOS_ERR_PROTOCOL;
     }
-    SSLContextRef ctx = NULL;
+    tls_ctx *ctx = NULL;
     if (ssl_session(fd, pr, &ctx, err, errlen) != 0) {
         return C11_IOS_ERR_IO;
     }
@@ -540,7 +595,7 @@ int lockdown_tls_begin(int fd, const pair_record *pr, void **ctx_out, char *err,
 
 int lockdown_tls_roundtrip(void *vctx, const char *body, size_t body_len, char **out, char *err,
                            size_t errlen) {
-    SSLContextRef ctx = (SSLContextRef)vctx;
+    tls_ctx *ctx = (tls_ctx *)vctx;
     if (tls_request(ctx, body, body_len, out, err, errlen) != 0) {
         return C11_IOS_ERR_PROTOCOL;
     }
@@ -548,7 +603,7 @@ int lockdown_tls_roundtrip(void *vctx, const char *body, size_t body_len, char *
 }
 
 int tls_raw_write(void *vctx, const void *buf, size_t len, char *err, size_t errlen) {
-    if (ssl_write_all((SSLContextRef)vctx, (const uint8_t *)buf, len) != 0) {
+    if (ssl_write_all((tls_ctx *)vctx, (const uint8_t *)buf, len) != 0) {
         snprintf(err, errlen, "tls: raw write");
         return -1;
     }
@@ -556,7 +611,7 @@ int tls_raw_write(void *vctx, const void *buf, size_t len, char *err, size_t err
 }
 
 int tls_raw_read_exact(void *vctx, void *buf, size_t len, char *err, size_t errlen) {
-    if (ssl_read_all((SSLContextRef)vctx, (uint8_t *)buf, len) != 0) {
+    if (ssl_read_all((tls_ctx *)vctx, (uint8_t *)buf, len) != 0) {
         snprintf(err, errlen, "tls: raw read");
         return -1;
     }
@@ -564,7 +619,7 @@ int tls_raw_read_exact(void *vctx, void *buf, size_t len, char *err, size_t errl
 }
 
 int lockdown_tls_send(void *vctx, const char *body, size_t body_len, char *err, size_t errlen) {
-    SSLContextRef ctx = (SSLContextRef)vctx;
+    tls_ctx *ctx = (tls_ctx *)vctx;
     uint8_t header[4] = {
         (uint8_t)(body_len >> 24), (uint8_t)(body_len >> 16),
         (uint8_t)(body_len >> 8), (uint8_t)body_len,
@@ -578,7 +633,7 @@ int lockdown_tls_send(void *vctx, const char *body, size_t body_len, char *err, 
 }
 
 int lockdown_tls_recv(void *vctx, char **out, size_t *out_len, char *err, size_t errlen) {
-    SSLContextRef ctx = (SSLContextRef)vctx;
+    tls_ctx *ctx = (tls_ctx *)vctx;
     uint8_t header[4];
     if (ssl_read_all(ctx, header, sizeof(header)) != 0) {
         snprintf(err, errlen, "tls: read length");
@@ -610,12 +665,16 @@ void lockdown_tls_end(void *vctx) {
     if (vctx == NULL) {
         return;
     }
-    SSLContextRef ctx = (SSLContextRef)vctx;
+    tls_ctx *ctx = (tls_ctx *)vctx;
     SSLConnectionRef conn = NULL;
-    SSLGetConnection(ctx, &conn);
-    SSLClose(ctx);
-    CFRelease(ctx);
+    SSLGetConnection(ctx->ssl, &conn);
+    pthread_mutex_lock(&ctx->lock);
+    SSLClose(ctx->ssl);
+    pthread_mutex_unlock(&ctx->lock);
+    CFRelease(ctx->ssl);
     free((void *)conn);
+    pthread_mutex_destroy(&ctx->lock);
+    free(ctx);
 }
 
 int lockdown_tls_query(int fd, const pair_record *pr, const char *key, char **out, char *err,
@@ -645,7 +704,7 @@ int lockdown_tls_query(int fd, const pair_record *pr, const char *key, char **ou
         return C11_IOS_ERR_PROTOCOL;
     }
 
-    SSLContextRef ctx = NULL;
+    tls_ctx *ctx = NULL;
     if (ssl_session(fd, pr, &ctx, err, errlen) != 0) {
         return C11_IOS_ERR_IO;
     }
@@ -660,10 +719,14 @@ int lockdown_tls_query(int fd, const pair_record *pr, const char *key, char **ou
                  key);
     char *payload = NULL;
     if (tls_request(ctx, body, (size_t)n, &payload, err, errlen) != 0) {
-        CFRelease(ctx);
+        SSLClose(ctx->ssl);
+        CFRelease(ctx->ssl);
+        free(ctx);
         return C11_IOS_ERR_PROTOCOL;
     }
-    CFRelease(ctx);
+    SSLClose(ctx->ssl);
+    CFRelease(ctx->ssl);
+    free(ctx);
 
     /* Reuse the plist helpers on the reply. */
     CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)payload, (CFIndex)strlen(payload));
