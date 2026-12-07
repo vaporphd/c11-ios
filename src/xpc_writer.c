@@ -143,7 +143,7 @@ void xpcw_payload_header(xpc_writer *w) {
     xpcw_u32(w, XPC_WRITER_BODY_VERSION);
 }
 
-static void w_uuid(xpc_writer *w, const uint8_t uuid[16]) {
+void xpcw_uuid(xpc_writer *w, const uint8_t uuid[16]) {
     xpcw_u32(w, XPC_TYPE_UUID);
     w_bytes(w, uuid, 16);
 }
@@ -189,7 +189,7 @@ size_t xpc_encode_handshake(uint8_t *out, size_t cap, const uint8_t uuid[16],
     xpcw_key(&w, "MessagingProtocolVersion");
     xpcw_uint64(&w, 7);
     xpcw_key(&w, "UUID");
-    w_uuid(&w, uuid);
+    xpcw_uuid(&w, uuid);
     xpcw_key(&w, "Properties");
     {
         xpc_dict_token props;

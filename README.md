@@ -17,7 +17,7 @@ behaviour are the reference; the code here is written from scratch.
 | M4 | installationproxy, install/uninstall | list, uninstall, AFC read/write (87 KB IPA round trip) and Install all work live |
 | M5 | device process: HID, RTP, HTTP Control API | HID live (Indigo digitizer, buttons, keyboard); HTTP Control API phase 1 live: `/health`, `/touch`, `/button`, `/key`, `/text`, `/screenshot`, `/apps` |
 | M6 | WebRTC publisher (libwebrtc) | prebuilt WebRTC M138 (macOS), H.264 decode + re-encode, offer/answer and ICE over the screen-room WS; test pattern and real AUs verified with viewcheck |
-| M7 | device process in C | RTP depacketizer (`c11_ios_rtp_*`) and the CoreDeviceProxy packet tunnel with UDP endpoints (`c11_ios_ustun_*`, IPv6/UDP only). Live: handshake against the device returns the tunnel addresses and a bound UDP port. Media start and the session loop are next |
+| M7 | device process in C | RTP depacketizer (`c11_ios_rtp_*`), the CoreDeviceProxy packet tunnel with UDP endpoints (`c11_ios_ustun_*`, IPv6/UDP only) and the screen stream (`c11_ios_screen_*`): start/stop media, RTP receive, Annex-B access units, RTCP RR/PLI. Live: 814 access units in 20 s, 3 keyframes, 0 drops |
 
 ## Control API
 
@@ -99,7 +99,7 @@ MIT. See [LICENSE](LICENSE).
 ## Checks
 
 ```sh
-make test                 # abi, h2, xpc, xpc-writer, bplist, rsd, axp, rtp, ipv6, ustun tests
+make test                 # abi, h2, xpc, xpc-writer, bplist, rsd, axp, rtp, ipv6, ustun, screen tests
 make xcframework          # universal static library + header
 PATH="$HOME/go/bin:$PATH" ./scripts/diff-list.sh   # list matches go-ios
 ```

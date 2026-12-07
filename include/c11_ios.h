@@ -17,6 +17,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "c11_rtp.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -209,6 +211,35 @@ int c11_ios_ustun_udp_send(c11_ios_udp *sock, const void *buf, size_t len, const
                            uint16_t dst_port);
 uint64_t c11_ios_ustun_udp_drops(c11_ios_udp *sock);
 void c11_ios_ustun_udp_close(c11_ios_udp *sock);
+
+/* The device screen stream: RTP over the packet tunnel, depacketized into
+ * Annex-B access units. Each complete unit is handed to the callback from the
+ * reader thread; the bytes are valid for the duration of the call. */
+typedef struct c11_ios_screen c11_ios_screen;
+typedef void (*c11_ios_screen_au_fn)(void *ctx, const c11_ios_rtp_au *au);
+
+typedef struct {
+    uint64_t packets;
+    uint64_t aus;
+    uint64_t keyframes;
+    uint64_t rtcp_sent;
+    uint64_t pli_sent;
+    uint64_t drops;
+    int width;
+    int height;
+    int framerate;
+    int payload_type;
+} c11_ios_screen_stats_t;
+
+c11_ios_screen *c11_ios_screen_open(c11_ios *ios, const char *udid, int64_t width,
+                                    int64_t height, c11_ios_screen_au_fn on_au, void *ctx);
+/* Asks the device for a keyframe (RTCP PLI). */
+int c11_ios_screen_request_keyframe(c11_ios_screen *screen);
+void c11_ios_screen_stats(c11_ios_screen *screen, c11_ios_screen_stats_t *out);
+/* Where the device sends RTP from; the same UDP port carries our RTCP back. */
+int c11_ios_screen_config(c11_ios_screen *screen, char *source_ip, size_t source_ip_len,
+                          uint16_t *source_port);
+void c11_ios_screen_close(c11_ios_screen *screen);
 
 /* A PNG capture session through screenservice. */
 typedef struct c11_ios_screenshot_session c11_ios_screenshot_session;

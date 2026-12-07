@@ -34,6 +34,7 @@ add_library(c11_ios STATIC
     src/rtp.c
     src/ipv6.c
     src/ustun.c
+    src/screen.c
     src/control.c
 )
 target_include_directories(c11_ios
@@ -52,6 +53,9 @@ add_executable(c11-ios-info tools/info.c)
 
 add_executable(c11-ios-ustun tools/ustun.c)
 target_link_libraries(c11-ios-ustun PRIVATE c11_ios)
+
+add_executable(c11-ios-screen tools/screen.c)
+target_link_libraries(c11-ios-screen PRIVATE c11_ios)
 target_link_libraries(c11-ios-info PRIVATE c11_ios)
 
 # WebRTC publisher: an optional Objective-C++ library on top of the prebuilt
@@ -165,6 +169,11 @@ add_test(NAME json COMMAND c11-ios-json-test)
 add_executable(c11-ios-rtp-test tests/rtp_test.c)
 target_link_libraries(c11-ios-rtp-test PRIVATE c11_ios)
 add_test(NAME rtp COMMAND c11-ios-rtp-test)
+
+add_executable(c11-ios-screen-test tests/screen_test.c)
+target_include_directories(c11-ios-screen-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-screen-test PRIVATE c11_ios)
+add_test(NAME screen COMMAND c11-ios-screen-test)
 
 add_executable(c11-ios-ustun-test tests/ustun_test.c)
 target_include_directories(c11-ios-ustun-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
