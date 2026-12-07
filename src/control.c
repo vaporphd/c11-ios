@@ -32,6 +32,14 @@
 #define MAX_HEADER 65536
 #define MAX_BODY (1024 * 1024)
 
+#define CONTROL_AU_SLOTS 64
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    int keyframe;
+} control_au;
+
 struct control_server {
     char udid[128];
     int listen_fd;
@@ -46,6 +54,16 @@ struct control_server {
     screenshot_session *shot;
     axp_session *axp;
     process_session *proc;
+
+    /* Media: /codec, /stream.au and /health metrics. */
+    int width;
+    int height;
+    control_metrics_fn metrics;
+    void *metrics_ctx;
+    control_au au[CONTROL_AU_SLOTS];
+    uint64_t au_seq;
+    pthread_mutex_t au_mu;
+    pthread_cond_t au_cv;
 };
 
 typedef struct {
@@ -493,6 +511,8 @@ static void handle_apps(control_server *s, int fd) {
     jw_free(&w);
 }
 
+static int server_stopping(control_server *s);
+
 static void handle_health(control_server *s, int fd) {
     json_writer w;
     jw_init(&w);
@@ -506,9 +526,136 @@ static void handle_health(control_server *s, int fd) {
     jw_element(&w);
     jw_key(&w, "version");
     jw_string(&w, "0.1.0");
+    if (s->metrics != NULL) {
+        jw_element(&w);
+        jw_key(&w, "metrics");
+        jw_object_open(&w);
+        s->metrics(&w, s->metrics_ctx);
+        jw_object_close(&w);
+    }
     jw_object_close(&w);
     send_json(fd, 200, &w);
     jw_free(&w);
+}
+
+static void handle_codec(control_server *s, int fd) {
+    json_writer w;
+    jw_init(&w);
+    jw_object_open(&w);
+    jw_element(&w);
+    jw_key(&w, "codec");
+    jw_string(&w, "h264");
+    jw_element(&w);
+    jw_key(&w, "width");
+    jw_int(&w, s->width);
+    jw_element(&w);
+    jw_key(&w, "height");
+    jw_int(&w, s->height);
+    jw_object_close(&w);
+    send_json(fd, 200, &w);
+    jw_free(&w);
+}
+
+/* stream_au starts at the next keyframe and then writes every access unit as
+ * [4-byte big-endian length][Annex-B]. Recording clients reconnect after a
+ * failure and get a fresh keyframe. */
+static void handle_stream_au(control_server *s, int fd) {
+    const char *header =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/octet-stream\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Connection: close\r\n"
+        "\r\n";
+    if (write_all(fd, header, strlen(header)) != 0) {
+        return;
+    }
+    pthread_mutex_lock(&s->au_mu);
+    uint64_t cursor = s->au_seq;
+    pthread_mutex_unlock(&s->au_mu);
+
+    uint8_t *copy = NULL;
+    size_t copy_cap = 0;
+    int started = 0;
+    while (!server_stopping(s)) {
+        pthread_mutex_lock(&s->au_mu);
+        if (s->au_seq == cursor) {
+            struct timespec deadline;
+            clock_gettime(CLOCK_REALTIME, &deadline);
+            deadline.tv_sec += 1;
+            pthread_cond_timedwait(&s->au_cv, &s->au_mu, &deadline);
+        }
+        if (s->au_seq == cursor) {
+            pthread_mutex_unlock(&s->au_mu);
+            continue;
+        }
+        /* A client that fell behind the ring skips ahead: recording keeps the
+         * freshest units instead of growing memory without bound. */
+        if (s->au_seq - cursor > CONTROL_AU_SLOTS) {
+            cursor = s->au_seq - CONTROL_AU_SLOTS;
+        }
+        control_au *slot = &s->au[cursor % CONTROL_AU_SLOTS];
+        int keyframe = slot->keyframe;
+        size_t len = slot->len;
+        if (len > copy_cap) {
+            uint8_t *grown = realloc(copy, len);
+            if (grown == NULL) {
+                pthread_mutex_unlock(&s->au_mu);
+                break;
+            }
+            copy = grown;
+            copy_cap = len;
+        }
+        memcpy(copy, slot->data, len);
+        cursor++;
+        pthread_mutex_unlock(&s->au_mu);
+
+        if (!started && !keyframe) {
+            continue;
+        }
+        started = 1;
+        uint8_t size[4] = {(uint8_t)(len >> 24), (uint8_t)(len >> 16), (uint8_t)(len >> 8),
+                           (uint8_t)len};
+        if (write_all(fd, size, sizeof(size)) != 0 || write_all(fd, copy, len) != 0) {
+            break;
+        }
+    }
+    free(copy);
+}
+
+void control_set_metrics(control_server *server, control_metrics_fn fn, void *ctx) {
+    if (server == NULL) {
+        return;
+    }
+    server->metrics = fn;
+    server->metrics_ctx = ctx;
+}
+
+void control_set_video(control_server *server, int width, int height) {
+    if (server == NULL) {
+        return;
+    }
+    server->width = width;
+    server->height = height;
+}
+
+void control_publish_au(control_server *server, const void *data, size_t len, int keyframe) {
+    if (server == NULL || data == NULL || len == 0) {
+        return;
+    }
+    pthread_mutex_lock(&server->au_mu);
+    control_au *slot = &server->au[server->au_seq % CONTROL_AU_SLOTS];
+    uint8_t *copy = realloc(slot->data, len);
+    if (copy == NULL) {
+        pthread_mutex_unlock(&server->au_mu);
+        return;
+    }
+    slot->data = copy;
+    memcpy(slot->data, data, len);
+    slot->len = len;
+    slot->keyframe = keyframe;
+    server->au_seq++;
+    pthread_cond_broadcast(&server->au_cv);
+    pthread_mutex_unlock(&server->au_mu);
 }
 
 
@@ -930,6 +1077,22 @@ static void dispatch(control_server *s, int fd, const control_request *req) {
         }
         return;
     }
+    if (strcmp(req->path, "/codec") == 0) {
+        if (is_get) {
+            handle_codec(s, fd);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/stream.au") == 0) {
+        if (is_get) {
+            handle_stream_au(s, fd);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
     if (strcmp(req->path, "/screenshot") == 0) {
         if (is_get) {
             handle_screenshot(s, fd);
@@ -1243,6 +1406,8 @@ control_server *control_start(const char *udid, const char *addr, char *err, siz
     s->refs = 0;
     pthread_mutex_init(&s->mu, NULL);
     pthread_cond_init(&s->done, NULL);
+    pthread_mutex_init(&s->au_mu, NULL);
+    pthread_cond_init(&s->au_cv, NULL);
     s->started = time(NULL);
 
     char host[128], port[16];

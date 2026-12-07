@@ -91,6 +91,11 @@ if(EXISTS "${C11_IOS_WEBRTC_DIR}/WebRTC.framework")
     add_executable(c11-ios-publisher tools/publisher.c)
     target_link_libraries(c11-ios-publisher PRIVATE c11_publisher)
 
+    # The device process: Control API + screen stream + publisher in one binary.
+    add_executable(c11-ios-device tools/device.c)
+    target_include_directories(c11-ios-device PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(c11-ios-device PRIVATE c11_publisher c11_ios)
+
     add_executable(c11-publisher-test tests/publisher_test.c)
     target_link_libraries(c11-publisher-test PRIVATE c11_publisher)
     add_test(NAME publisher COMMAND c11-publisher-test)

@@ -17,7 +17,7 @@ behaviour are the reference; the code here is written from scratch.
 | M4 | installationproxy, install/uninstall | list, uninstall, AFC read/write (87 KB IPA round trip) and Install all work live |
 | M5 | device process: HID, RTP, HTTP Control API | HID live (Indigo digitizer, buttons, keyboard); HTTP Control API phase 1 live: `/health`, `/touch`, `/button`, `/key`, `/text`, `/screenshot`, `/apps` |
 | M6 | WebRTC publisher (libwebrtc) | prebuilt WebRTC M138 (macOS), H.264 decode + re-encode, offer/answer and ICE over the screen-room WS; test pattern and real AUs verified with viewcheck |
-| M7 | device process in C | RTP depacketizer (`c11_ios_rtp_*`), the CoreDeviceProxy packet tunnel with UDP endpoints (`c11_ios_ustun_*`, IPv6/UDP only) and the screen stream (`c11_ios_screen_*`): start/stop media, RTP receive, Annex-B access units, RTCP RR/PLI. Live: 814 access units in 20 s, 3 keyframes, 0 drops |
+| M7 | device process in C | RTP depacketizer, the CoreDeviceProxy packet tunnel (UDP only), the screen stream (start/stop, Annex-B AUs, RTCP RR/PLI) and `c11-ios-device`: Control API, `/codec`, `/stream.au`, `/health` and the libwebrtc publisher in one binary. Live: console renders, recording works, 0 dropped datagrams |
 
 ## Control API
 

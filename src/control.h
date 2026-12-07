@@ -38,6 +38,15 @@ typedef struct {
 int control_parse_request(const char *data, size_t len, control_request *req, char *err,
                           size_t errlen);
 
+/* Media hooks for the device process: /codec, /stream.au and the publisher and
+ * stream counters merged into /health under "metrics". */
+typedef void (*control_metrics_fn)(json_writer *w, void *ctx);
+void control_set_metrics(control_server *server, control_metrics_fn fn, void *ctx);
+void control_set_video(control_server *server, int width, int height);
+/* control_publish_au feeds recording clients; it never blocks the caller and
+ * drops the oldest access unit when a client falls behind. */
+void control_publish_au(control_server *server, const void *data, size_t len, int keyframe);
+
 /* Parses a JSON body; returns NULL with err on failure. */
 json_value *control_json_body(const control_request *req, char *err, size_t errlen);
 
