@@ -103,6 +103,15 @@ typedef struct {
     size_t count;
 } axp_tree;
 
+/* A persistent AXP connection: tunnel, DTX and the accessibility
+ * subscription. Walks reuse it. Not thread-safe; callers serialize. */
+typedef struct axp_session axp_session;
+
+axp_session *axp_session_open(const char *udid, char *err, size_t errlen);
+int axp_session_walk(axp_session *session, size_t max_elements, axp_tree *out, char *err,
+                     size_t errlen);
+void axp_session_close(axp_session *session);
+
 /* Connects to remoteAXService, subscribes, and walks the frontmost app. */
 int axp_walk(const char *udid, size_t max_elements, axp_tree *out, char *err, size_t errlen);
 

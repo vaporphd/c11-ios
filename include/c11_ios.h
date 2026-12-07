@@ -110,6 +110,18 @@ typedef void (*c11_ios_axp_cb)(void *ctx, int status, const c11_ios_axp_element 
 int c11_ios_axp_tree(c11_ios *ios, const char *udid, size_t max_elements, c11_ios_axp_cb cb,
                      void *ctx);
 
+/* A persistent AXP connection. Open it once and walk repeatedly; opening
+ * pays the tunnel, DTX and subscription cost. Not safe for concurrent walks. */
+typedef struct c11_ios_axp_session c11_ios_axp_session;
+
+/* Opens the session synchronously. */
+int c11_ios_axp_session_open(c11_ios *ios, const char *udid, c11_ios_axp_session **session);
+/* Walks the frontmost app through an open session. The callback runs on the
+ * loop thread and receives borrowed strings. */
+int c11_ios_axp_session_tree(c11_ios *ios, c11_ios_axp_session *session, size_t max_elements,
+                             c11_ios_axp_cb cb, void *ctx);
+void c11_ios_axp_session_close(c11_ios_axp_session *session);
+
 /* Library version, e.g. "0.1.0". */
 const char *c11_ios_version(void);
 

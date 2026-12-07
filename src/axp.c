@@ -1055,31 +1055,15 @@ static int element_from(dtx_conn *dtx, const axp_object *object, int parent, int
     return 0;
 }
 
-int axp_walk(const char *udid, size_t max_elements, axp_tree *out, char *err, size_t errlen) {
-    memset(out, 0, sizeof(*out));
-    if (max_elements == 0) {
-        max_elements = AXP_MAX_ELEMENTS_DEFAULT;
-    }
-    tunnel_session session;
-    if (tunnel_open(udid, &session, err, errlen) != 0) {
-        return -1;
-    }
-    uint32_t port = rsd_service_port(&session.rsd, AXP_SERVICE);
-    if (port == 0) {
-        snprintf(err, errlen, "%s is not offered", AXP_SERVICE);
-        tunnel_close(&session);
-        return -1;
-    }
-    dtx_conn *dtx = dtx_connect(session.ip, (int)port, 0, err, errlen);
-    if (dtx == NULL) {
-        tunnel_close(&session);
-        return -1;
-    }
+struct axp_session {
+    tunnel_session tunnel;
+    dtx_conn *dtx;
+    int primed;
+};
 
-    int rc = -1;
-    size_t capacity = 0;
-    /* The phone answers only a client that needs accessibility, and then
-     * pushes the screen's tree after every change. */
+/* The phone answers only a client that needs accessibility, and then pushes
+ * the screen's tree after every change. */
+static int subscribe_accessibility(dtx_conn *dtx, char *err, size_t errlen) {
     uint8_t subscribe[1024];
     bpl_obj *needs = bpl_bool(1);
     bpl_arch *subscriber = bpl_arch_new();
@@ -1089,20 +1073,77 @@ int axp_walk(const char *udid, size_t max_elements, axp_tree *out, char *err, si
     bpl_free(needs);
     if (subscribe_len == 0) {
         snprintf(err, errlen, "axp: cannot encode clientNeedsAccessibility:");
-        goto done;
+        return -1;
     }
-    dtx_arg subscriber_arg = {.kind = DTX_ARG_BYTES, .bytes = subscribe, .bytes_len = subscribe_len};
-    if (dtx_send(dtx, 0, "clientNeedsAccessibility:", &subscriber_arg, 1, err, errlen) != 0) {
-        goto done;
+    dtx_arg arg = {.kind = DTX_ARG_BYTES, .bytes = subscribe, .bytes_len = subscribe_len};
+    return dtx_send(dtx, 0, "clientNeedsAccessibility:", &arg, 1, err, errlen);
+}
+
+axp_session *axp_session_open(const char *udid, char *err, size_t errlen) {
+    axp_session *session = calloc(1, sizeof(*session));
+    if (session == NULL) {
+        snprintf(err, errlen, "out of memory");
+        return NULL;
+    }
+    if (tunnel_open(udid, &session->tunnel, err, errlen) != 0) {
+        free(session);
+        return NULL;
+    }
+    uint32_t port = rsd_service_port(&session->tunnel.rsd, AXP_SERVICE);
+    if (port == 0) {
+        snprintf(err, errlen, "%s is not offered", AXP_SERVICE);
+        tunnel_close(&session->tunnel);
+        free(session);
+        return NULL;
+    }
+    session->dtx = dtx_connect(session->tunnel.ip, (int)port, 0, err, errlen);
+    if (session->dtx == NULL) {
+        tunnel_close(&session->tunnel);
+        free(session);
+        return NULL;
+    }
+    if (subscribe_accessibility(session->dtx, err, errlen) != 0) {
+        dtx_close(session->dtx);
+        tunnel_close(&session->tunnel);
+        free(session);
+        return NULL;
+    }
+    return session;
+}
+
+void axp_session_close(axp_session *session) {
+    if (session == NULL) {
+        return;
+    }
+    dtx_close(session->dtx);
+    tunnel_close(&session->tunnel);
+    free(session);
+}
+
+int axp_session_walk(axp_session *session, size_t max_elements, axp_tree *out, char *err,
+                     size_t errlen) {
+    memset(out, 0, sizeof(*out));
+    if (session == NULL || session->dtx == NULL) {
+        snprintf(err, errlen, "axp: no session");
+        return -1;
+    }
+    if (max_elements == 0) {
+        max_elements = AXP_MAX_ELEMENTS_DEFAULT;
+    }
+    dtx_conn *dtx = session->dtx;
+
+    /* The first walk waits for the subscription's tree push. Some iOS builds
+     * drop a request that arrives before that. */
+    if (!session->primed) {
+        axp_response first_push = {0};
+        if (wait_response(dtx, AXP_REQUEST_TREE_DUMP, &first_push, err, errlen) == 0) {
+            axp_response_free(&first_push);
+        }
+        session->primed = 1;
     }
 
-    /* Wait for the first tree push: it proves the subscription is active.
-     * Some iOS builds drop a request that arrives before that. */
-    axp_response first_push = {0};
-    if (wait_response(dtx, AXP_REQUEST_TREE_DUMP, &first_push, err, errlen) == 0) {
-        axp_response_free(&first_push);
-    }
-
+    int rc = -1;
+    size_t capacity = 0;
     axp_request app_request = {.type = AXP_REQUEST_FRONTMOST_APP, .client_type = AXP_CLIENT_TYPE};
     if (send_request(dtx, &app_request, err, errlen) != 0) {
         goto done;
@@ -1131,9 +1172,6 @@ int axp_walk(const char *udid, size_t max_elements, axp_tree *out, char *err, si
     item *stack = calloc(stack_cap, sizeof(*stack));
     if (stack == NULL) {
         snprintf(err, errlen, "out of memory");
-        goto done;
-    }
-    if (stack_cap == 0) {
         goto done;
     }
     stack[stack_len++] = (item){app, -1, 0};
@@ -1191,10 +1229,18 @@ int axp_walk(const char *udid, size_t max_elements, axp_tree *out, char *err, si
     }
 
 done:
-    dtx_close(dtx);
-    tunnel_close(&session);
     if (rc != 0) {
         axp_tree_free(out);
     }
+    return rc;
+}
+
+int axp_walk(const char *udid, size_t max_elements, axp_tree *out, char *err, size_t errlen) {
+    axp_session *session = axp_session_open(udid, err, errlen);
+    if (session == NULL) {
+        return -1;
+    }
+    int rc = axp_session_walk(session, max_elements, out, err, errlen);
+    axp_session_close(session);
     return rc;
 }
