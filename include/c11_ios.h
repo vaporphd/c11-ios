@@ -186,6 +186,16 @@ int c11_ios_service_stream_write(c11_ios *ios, c11_ios_service_stream *stream, c
 int c11_ios_service_stream_shutdown(c11_ios *ios, c11_ios_service_stream *stream);
 void c11_ios_service_stream_close(c11_ios_service_stream *stream);
 
+/* A PNG capture session through screenservice. */
+typedef struct c11_ios_screenshot_session c11_ios_screenshot_session;
+
+int c11_ios_screenshot_session_open(c11_ios *ios, const char *udid,
+                                    c11_ios_screenshot_session **session);
+int c11_ios_screenshot(c11_ios *ios, c11_ios_screenshot_session *session, char **png,
+                       size_t *len);
+void c11_ios_screenshot_free(char *png);
+void c11_ios_screenshot_session_close(c11_ios_screenshot_session *session);
+
 /* Library version, e.g. "0.1.0". */
 
 const char *c11_ios_version(void);

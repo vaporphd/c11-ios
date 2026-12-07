@@ -15,6 +15,7 @@
 #include "process.h"
 #include "crash.h"
 #include "service.h"
+#include "screenshot.h"
 #include "service_stream.h"
 #include "syslog.h"
 #include "internal.h"
@@ -645,6 +646,42 @@ int c11_ios_service_stream_shutdown(c11_ios *ios, c11_ios_service_stream *stream
 
 void c11_ios_service_stream_close(c11_ios_service_stream *stream) {
     service_stream_close((service_stream *)stream);
+}
+
+int c11_ios_screenshot_session_open(c11_ios *ios, const char *udid,
+                                    c11_ios_screenshot_session **session) {
+    if (ios == NULL || udid == NULL || session == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    *session = NULL;
+    char err[512] = {0};
+    screenshot_session *opened = screenshot_session_open(udid, err, sizeof(err));
+    if (opened == NULL) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    *session = (c11_ios_screenshot_session *)opened;
+    return C11_IOS_OK;
+}
+
+int c11_ios_screenshot(c11_ios *ios, c11_ios_screenshot_session *session, char **png,
+                       size_t *len) {
+    if (ios == NULL || session == NULL || png == NULL || len == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    if (screenshot_session_capture((screenshot_session *)session, png, len, err, sizeof(err)) !=
+        0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return C11_IOS_OK;
+}
+
+void c11_ios_screenshot_free(char *png) { free(png); }
+
+void c11_ios_screenshot_session_close(c11_ios_screenshot_session *session) {
+    screenshot_session_close((screenshot_session *)session);
 }
 
 int c11_ios_query_device(c11_ios *ios, const char *udid, const char *key,
