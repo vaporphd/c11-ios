@@ -1093,10 +1093,43 @@ static void handle_app_state(control_server *s, int fd, const control_request *r
     jw_free(&w);
 }
 
+/* Drops every cached device session. Installing a package re-registers the
+ * app and can reset the device's services, leaving the old RSD handshakes
+ * dead; the next request re-handshakes from scratch. */
+static void reset_sessions(control_server *s) {
+    if (s->hid != NULL) {
+        hid_session_close(s->hid);
+        s->hid = NULL;
+    }
+    if (s->shot != NULL) {
+        screenshot_session_close(s->shot);
+        s->shot = NULL;
+    }
+    if (s->axp != NULL) {
+        axp_session_close(s->axp);
+        s->axp = NULL;
+    }
+    if (s->proc != NULL) {
+        process_session_close(s->proc);
+        s->proc = NULL;
+    }
+}
+
 static void dispatch(control_server *s, int fd, const control_request *req) {
     int is_get = strcmp(req->method, "GET") == 0;
     int is_post = strcmp(req->method, "POST") == 0;
 
+    if (strcmp(req->path, "/reset") == 0) {
+        if (is_post) {
+            pthread_mutex_lock(&s->mu);
+            reset_sessions(s);
+            pthread_mutex_unlock(&s->mu);
+            send_response(fd, 204, "application/json", "", 0);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
     if (strcmp(req->path, "/health") == 0) {
         if (is_get) {
             handle_health(s, fd);
