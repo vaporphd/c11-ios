@@ -351,6 +351,13 @@ static int send_rtcp(c11_ios_screen *screen, const uint8_t *packet, size_t len) 
     return 0;
 }
 
+static void screen_fail(c11_ios_screen *screen, const char *reason) {
+    __atomic_store_n(&screen->alive, 0, __ATOMIC_RELAXED);
+    snprintf(screen->reason, sizeof(screen->reason), "%s", reason != NULL ? reason : "screen: stopped");
+    fprintf(stderr, "screen: stream stopped: %s\n", screen->reason);
+    fflush(stderr);
+}
+
 static void *screen_thread(void *arg) {
     c11_ios_screen *screen = arg;
     uint8_t pli[12];
@@ -363,6 +370,14 @@ static void *screen_thread(void *arg) {
     uint8_t buf[2048];
 
     while (!screen->stop) {
+        char tun_err[160] = {0};
+        if (c11_ios_ustun_failed(screen->ustun, tun_err, sizeof(tun_err))) {
+            /* The reader thread died. Waiting on the UDP queue would time out
+             * forever and /health would keep reporting a frozen stream; stop
+             * with the reason so the device process can reopen the session. */
+            screen_fail(screen, tun_err);
+            break;
+        }
         size_t got = 0;
         int rc = ustun_udp_recv(screen->udp, buf, sizeof(buf), &got, NULL, 0, NULL,
                                 RECV_TIMEOUT_MS);
@@ -380,6 +395,7 @@ static void *screen_thread(void *arg) {
                 }
             }
         } else if (rc < 0) {
+            screen_fail(screen, "screen: udp queue closed");
             break;
         }
         int64_t now = now_ms();
@@ -524,6 +540,7 @@ c11_ios_screen *c11_ios_screen_open(c11_ios *ios, const char *udid, int64_t widt
         screen_free(screen);
         return NULL;
     }
+    __atomic_store_n(&screen->alive, 1, __ATOMIC_RELAXED);
     if (pthread_create(&screen->thread, NULL, screen_thread, screen) != 0) {
         api_set_error(ios, "screen: thread");
         screen_free(screen);
@@ -564,6 +581,8 @@ void c11_ios_screen_stats(c11_ios_screen *screen, c11_ios_screen_stats_t *out) {
     out->height = 0;
     out->framerate = screen->cfg.framerate;
     out->payload_type = screen->cfg.payload_type;
+    out->alive = __atomic_load_n(&screen->alive, __ATOMIC_RELAXED);
+    snprintf(out->error, sizeof(out->error), "%s", screen->reason);
 }
 
 int c11_ios_screen_config(c11_ios_screen *screen, char *source_ip, size_t source_ip_len,

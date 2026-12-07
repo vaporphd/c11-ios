@@ -329,6 +329,22 @@ const char *ustun_client_addr(c11_ios_ustun *tun) { return tun != NULL ? tun->cl
 
 const char *ustun_server_addr(c11_ios_ustun *tun) { return tun != NULL ? tun->server_text : NULL; }
 
+int ustun_failed(c11_ios_ustun *tun, char *err, size_t errlen) {
+    if (tun == NULL) {
+        if (err != NULL && errlen > 0) {
+            snprintf(err, errlen, "ustun: no tunnel");
+        }
+        return 1;
+    }
+    pthread_mutex_lock(&tun->mu);
+    int failed = tun->failed;
+    if (failed && err != NULL && errlen > 0) {
+        snprintf(err, errlen, "%s", tun->err[0] != '\0' ? tun->err : "ustun: reader stopped");
+    }
+    pthread_mutex_unlock(&tun->mu);
+    return failed;
+}
+
 int ustun_udp_open(c11_ios_ustun *tun, uint16_t port, c11_ios_udp **out, char *err,
                    size_t errlen) {
     if (tun == NULL || out == NULL) {
@@ -544,6 +560,10 @@ const char *c11_ios_ustun_client_addr(c11_ios_ustun *tun) { return ustun_client_
 const char *c11_ios_ustun_server_addr(c11_ios_ustun *tun) { return ustun_server_addr(tun); }
 
 void c11_ios_ustun_close(c11_ios_ustun *tun) { ustun_close(tun); }
+
+int c11_ios_ustun_failed(c11_ios_ustun *tun, char *err, size_t errlen) {
+    return ustun_failed(tun, err, errlen);
+}
 
 int c11_ios_ustun_udp_open(c11_ios_ustun *tun, uint16_t port, c11_ios_udp **sock) {
     char err[256] = {0};

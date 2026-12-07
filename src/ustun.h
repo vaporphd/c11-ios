@@ -52,4 +52,7 @@ int ustun_udp_send(c11_ios_udp *sock, const uint8_t *buf, size_t len, const char
 uint64_t ustun_udp_drops(c11_ios_udp *sock);
 void ustun_udp_close(c11_ios_udp *sock);
 
+/* ustun_failed reports whether the reader stopped; the reason lands in err. */
+int ustun_failed(c11_ios_ustun *tun, char *err, size_t errlen);
+
 #endif /* C11_IOS_USTUN_H */

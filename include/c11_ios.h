@@ -211,6 +211,8 @@ int c11_ios_ustun_udp_send(c11_ios_udp *sock, const void *buf, size_t len, const
                            uint16_t dst_port);
 uint64_t c11_ios_ustun_udp_drops(c11_ios_udp *sock);
 void c11_ios_ustun_udp_close(c11_ios_udp *sock);
+/* 1 once the tunnel reader stopped (the reason lands in err); 0 while alive. */
+int c11_ios_ustun_failed(c11_ios_ustun *tun, char *err, size_t errlen);
 
 /* The device screen stream: RTP over the packet tunnel, depacketized into
  * Annex-B access units. Each complete unit is handed to the callback from the
@@ -229,6 +231,10 @@ typedef struct {
     int height;
     int framerate;
     int payload_type;
+    /* 0 once the reader stopped: the tunnel failed or the UDP queue closed.
+     * error carries the reason; the stream never resumes by itself. */
+    int alive;
+    char error[160];
 } c11_ios_screen_stats_t;
 
 c11_ios_screen *c11_ios_screen_open(c11_ios *ios, const char *udid, int64_t width,

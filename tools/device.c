@@ -10,6 +10,7 @@
  * media path; the daemon keeps its own signaling room.
  */
 
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,6 +35,7 @@ typedef struct {
     c11_ios_screen *screen;
     c11_publisher *publisher;
     control_server *control;
+    pthread_mutex_t screen_mu;
     int width;
     int height;
     uint64_t written;
@@ -41,9 +43,11 @@ typedef struct {
 
 static void on_keyframe_request(void *ctx) {
     device *d = ctx;
+    pthread_mutex_lock(&d->screen_mu);
     if (d->screen != NULL) {
         c11_ios_screen_request_keyframe(d->screen);
     }
+    pthread_mutex_unlock(&d->screen_mu);
 }
 
 static void on_au(void *ctx, const c11_ios_rtp_au *au) {
@@ -65,9 +69,11 @@ static void metrics(json_writer *w, void *ctx) {
     device *d = ctx;
     c11_ios_screen_stats_t stream;
     memset(&stream, 0, sizeof(stream));
+    pthread_mutex_lock(&d->screen_mu);
     if (d->screen != NULL) {
         c11_ios_screen_stats(d->screen, &stream);
     }
+    pthread_mutex_unlock(&d->screen_mu);
     jw_element(w);
     jw_key(w, "stream");
     jw_object_open(w);
@@ -95,6 +101,12 @@ static void metrics(json_writer *w, void *ctx) {
     jw_element(w);
     jw_key(w, "framerate");
     jw_int(w, stream.framerate);
+    jw_element(w);
+    jw_key(w, "alive");
+    jw_bool(w, stream.alive);
+    jw_element(w);
+    jw_key(w, "error");
+    jw_string(w, stream.error);
     jw_object_close(w);
 
     c11_publisher_stats pub;
@@ -175,6 +187,33 @@ static void metrics(json_writer *w, void *ctx) {
     jw_array_close(w);
 }
 
+static int reopen_screen(device *d, const char *udid) {
+    pthread_mutex_lock(&d->screen_mu);
+    c11_ios_screen *old = d->screen;
+    d->screen = NULL;
+    pthread_mutex_unlock(&d->screen_mu);
+
+    c11_ios_screen_close(old);
+
+    c11_ios_screen *fresh = c11_ios_screen_open(d->ios, udid, d->width, d->height, on_au, d);
+    if (fresh == NULL) {
+        fprintf(stderr, "c11-ios-device: screen restart failed: %s\n", c11_ios_last_error(d->ios));
+        fflush(stderr);
+        return -1;
+    }
+    pthread_mutex_lock(&d->screen_mu);
+    d->screen = fresh;
+    pthread_mutex_unlock(&d->screen_mu);
+
+    c11_ios_screen_stats_t st;
+    memset(&st, 0, sizeof(st));
+    c11_ios_screen_stats(fresh, &st);
+    fprintf(stderr, "c11-ios-device: screen restarted (payload=%d fps=%d)\n", st.payload_type,
+            st.framerate);
+    fflush(stderr);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *udid = NULL;
     const char *control_addr = "127.0.0.1:7430";
@@ -216,6 +255,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     device d = {.ios = ios, .width = width, .height = height};
+    pthread_mutex_init(&d.screen_mu, NULL);
     char err[512] = {0};
 
     d.control = control_start(udid, control_addr, err, sizeof(err));
@@ -257,8 +297,32 @@ int main(int argc, char **argv) {
     printf("c11-ios-device: screen payload=%d fps=%d\n", stream.payload_type, stream.framerate);
     fflush(stdout);
 
+    int restarts = 0;
     while (!stop_requested) {
         sleep(1);
+        c11_ios_screen_stats_t st;
+        memset(&st, 0, sizeof(st));
+        pthread_mutex_lock(&d.screen_mu);
+        int have = d.screen != NULL;
+        if (have) {
+            c11_ios_screen_stats(d.screen, &st);
+        }
+        pthread_mutex_unlock(&d.screen_mu);
+        if (!have || !st.alive) {
+            if (have) {
+                fprintf(stderr, "c11-ios-device: screen stopped: %s\n", st.error);
+                fflush(stderr);
+            }
+            if (reopen_screen(&d, udid) == 0) {
+                restarts = 0;
+            } else if (++restarts >= 5) {
+                fprintf(stderr, "c11-ios-device: screen restart failed %d times, giving up\n",
+                        restarts);
+                break;
+            } else {
+                sleep(3);
+            }
+        }
     }
     printf("c11-ios-device: stopping\n");
     c11_ios_screen_close(d.screen);

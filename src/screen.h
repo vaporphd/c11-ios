@@ -46,7 +46,9 @@ struct c11_ios_screen {
     pthread_t thread;
     int started;
     int stop;
+    int alive;
     char err[256];
+    char reason[160];
 
     c11_ios_screen_au_fn on_au;
     void *ctx;
