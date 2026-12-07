@@ -145,6 +145,16 @@ int c11_ios_process_terminate(c11_ios *ios, c11_ios_process_session *session,
 void c11_ios_process_session_close(c11_ios_process_session *session);
 void c11_ios_processes_free(c11_ios_process *processes, size_t count);
 
+/* A device syslog stream. Lines are UTF-8 and do not include the newline. */
+typedef struct c11_ios_syslog_session c11_ios_syslog_session;
+
+int c11_ios_syslog_open(c11_ios *ios, const char *udid, c11_ios_syslog_session **session);
+/* Returns 1 with a line, 0 when none arrived within a second, or a negative
+ * error code. Free the line with c11_ios_syslog_free. */
+int c11_ios_syslog_next(c11_ios *ios, c11_ios_syslog_session *session, char **line);
+void c11_ios_syslog_free(char *line);
+void c11_ios_syslog_close(c11_ios_syslog_session *session);
+
 /* Library version, e.g. "0.1.0". */
 
 const char *c11_ios_version(void);

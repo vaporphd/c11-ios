@@ -33,6 +33,9 @@ typedef struct {
  * RSDCheckin plist exchange that ".shim.remote" services require; native
  * RemoteXPC-era services such as dtservicehub do not. */
 dtx_conn *dtx_connect(const char *host, int port, int checkin, char *err, size_t errlen);
+
+/* The two framed plists (.shim.remote services) a raw RSD connection needs. */
+int dtx_rsd_checkin(int fd, char *err, size_t errlen);
 void dtx_close(dtx_conn *conn);
 
 /* Opens a named service channel; returns its code or -1. */

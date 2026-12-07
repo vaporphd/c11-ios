@@ -13,6 +13,7 @@
 #include "ax.h"
 #include "axp.h"
 #include "process.h"
+#include "syslog.h"
 #include "internal.h"
 
 struct c11_ios {
@@ -497,6 +498,40 @@ void c11_ios_processes_free(c11_ios_process *processes, size_t count) {
         free((char *)processes[i].path);
     }
     free(processes);
+}
+
+int c11_ios_syslog_open(c11_ios *ios, const char *udid, c11_ios_syslog_session **session) {
+    if (ios == NULL || udid == NULL || session == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    *session = NULL;
+    char err[512] = {0};
+    syslog_session *opened = syslog_open(udid, err, sizeof(err));
+    if (opened == NULL) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    *session = (c11_ios_syslog_session *)opened;
+    return C11_IOS_OK;
+}
+
+int c11_ios_syslog_next(c11_ios *ios, c11_ios_syslog_session *session, char **line) {
+    if (ios == NULL || session == NULL || line == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    int rc = syslog_next((syslog_session *)session, line, err, sizeof(err));
+    if (rc < 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return rc;
+}
+
+void c11_ios_syslog_free(char *line) { free(line); }
+
+void c11_ios_syslog_close(c11_ios_syslog_session *session) {
+    syslog_close((syslog_session *)session);
 }
 
 int c11_ios_query_device(c11_ios *ios, const char *udid, const char *key,

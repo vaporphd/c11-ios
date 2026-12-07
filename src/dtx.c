@@ -151,7 +151,7 @@ static int plist_request_is(CFPropertyListRef plist, CFStringRef expected) {
 
 /* The shim services answer the check-in with two framed plists: RSDCheckin and
  * StartService. Both must be consumed before the DTX stream starts. */
-static int rsd_checkin(int fd, char *err, size_t errlen) {
+int dtx_rsd_checkin(int fd, char *err, size_t errlen) {
     CFMutableDictionaryRef dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
                                                            &kCFTypeDictionaryKeyCallBacks,
                                                            &kCFTypeDictionaryValueCallBacks);
@@ -917,7 +917,7 @@ dtx_conn *dtx_connect(const char *host, int port, int checkin, char *err, size_t
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-    if (checkin && rsd_checkin(fd, err, errlen) != 0) {
+    if (checkin && dtx_rsd_checkin(fd, err, errlen) != 0) {
         close(fd);
         return NULL;
     }
