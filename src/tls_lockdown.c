@@ -29,25 +29,32 @@ typedef struct {
 
 static OSStatus ssl_read(SSLConnectionRef conn, void *data, size_t *len) {
     io_ref *io = (io_ref *)conn;
-    ssize_t n = read(io->fd, data, *len);
+    size_t requested = *len;
+    ssize_t n = read(io->fd, data, requested);
     if (n < 0) {
+        *len = 0;
         return errSSLWouldBlock;
     }
     if (n == 0) {
+        *len = 0;
         return errSSLClosedGraceful;
     }
     *len = (size_t)n;
-    return noErr;
+    /* A short read is not success: SecureTransport expects WouldBlock so it
+     * can call us again for the rest of the record. */
+    return (size_t)n < requested ? errSSLWouldBlock : noErr;
 }
 
 static OSStatus ssl_write(SSLConnectionRef conn, const void *data, size_t *len) {
     io_ref *io = (io_ref *)conn;
-    ssize_t n = write(io->fd, data, *len);
-    if (n < 0) {
+    size_t requested = *len;
+    ssize_t n = write(io->fd, data, requested);
+    if (n <= 0) {
+        *len = 0;
         return errSSLWouldBlock;
     }
     *len = (size_t)n;
-    return noErr;
+    return (size_t)n < requested ? errSSLWouldBlock : noErr;
 }
 
 static char *pem_to_der(const char *pem, size_t *out_len) {
@@ -326,15 +333,19 @@ static int ssl_write_all(SSLContextRef ctx, const uint8_t *buf, size_t len) {
 
 static int ssl_read_all(SSLContextRef ctx, uint8_t *buf, size_t len) {
     while (len > 0) {
-        size_t n = len;
-        OSStatus status = SSLRead(ctx, buf, len, &n);
+        size_t want = len;
+        size_t n = want;
+        OSStatus status = SSLRead(ctx, buf, want, &n);
         if (status == errSSLWouldBlock) {
             continue;
         }
-        if (n == 0) {
+        if (n == 0 && status != noErr && status != errSSLWouldBlock) {
             return -1;
         }
-        if (status != noErr && status != errSSLWouldBlock) {
+        if (n == 0) {
+            if (status == noErr || status == errSSLWouldBlock) {
+                continue;
+            }
             return -1;
         }
         buf += n;
