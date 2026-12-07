@@ -16,7 +16,7 @@ behaviour are the reference; the code here is written from scratch.
 | M3 | CoreDevice services, instruments, AX | screen capture, process list, launch/terminate work; DTX live; `c11-ios-ax` walks the accessibility tree; `c11-ios-axp` reads AXP frames |
 | M4 | installationproxy, install/uninstall | list, uninstall, AFC read/write (87 KB IPA round trip) and Install all work live |
 | M5 | device process: HID, RTP, HTTP Control API | HID live (Indigo digitizer, buttons, keyboard); HTTP Control API phase 1 live: `/health`, `/touch`, `/button`, `/key`, `/text`, `/screenshot`, `/apps` |
-| M6 | WebRTC publisher (libwebrtc) | not started |
+| M6 | WebRTC publisher (libwebrtc) | prebuilt WebRTC M138 (macOS), H.264 decode + re-encode, offer/answer and ICE over the screen-room WS; test pattern and real AUs verified with viewcheck |
 
 ## Control API
 
@@ -35,6 +35,22 @@ behaviour are the reference; the code here is written from scratch.
 Errors are `{"error":"..."}` with 400/404/405/503. Device calls are serialized;
 the HID session opens on first input (the first touch pays a ~1 s digitizer
 warm-up). `/tree`, `/syslog`, `/crash` and app control are the next phase.
+
+## WebRTC publisher
+
+`scripts/fetch-webrtc.sh` downloads the macOS slice of the prebuilt WebRTC
+framework into `build/webrtc` (BSD, 41 MB, not committed). With the framework
+present, CMake builds `libc11_publisher.a` and `c11-ios-publisher`:
+
+```sh
+scripts/fetch-webrtc.sh
+cmake -S . -B build && cmake --build build
+./build/c11-ios-publisher 'ws://127.0.0.1:7420/v1/devices/<udid>/screen?role=publisher' 1170 2532 60 --pattern
+./build/c11-ios-publisher '...' 1170 2532 60 --aus file.bin --loop
+```
+
+The publisher answers viewer offers, decodes Annex-B H.264 with VideoToolbox and
+feeds the raw frames to libwebrtc, which re-encodes them per viewer.
 
 ## Build
 

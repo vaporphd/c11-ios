@@ -48,6 +48,40 @@ target_link_libraries(c11-ios-list PRIVATE c11_ios)
 add_executable(c11-ios-info tools/info.c)
 target_link_libraries(c11-ios-info PRIVATE c11_ios)
 
+# WebRTC publisher: an optional Objective-C++ library on top of the prebuilt
+# macOS WebRTC framework (scripts/fetch-webrtc.sh). The core library stays
+# dependency-free.
+set(C11_IOS_WEBRTC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/webrtc" CACHE PATH
+    "Directory containing WebRTC.framework")
+if(EXISTS "${C11_IOS_WEBRTC_DIR}/WebRTC.framework")
+    enable_language(OBJCXX)
+    add_library(c11_publisher STATIC
+        src/publisher/publisher.mm
+    )
+    target_include_directories(c11_publisher PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_options(c11_publisher PRIVATE -fobjc-arc -Wall -Wextra "-F${C11_IOS_WEBRTC_DIR}")
+    set_target_properties(c11_publisher PROPERTIES
+        OSX_DEPLOYMENT_TARGET "11.0"
+    )
+    target_link_options(c11_publisher PUBLIC
+        "-F${C11_IOS_WEBRTC_DIR}"
+        "-Wl,-rpath,${C11_IOS_WEBRTC_DIR}"
+    )
+    target_link_libraries(c11_publisher PUBLIC
+        "-framework WebRTC"
+        "-framework Foundation"
+        "-framework AVFoundation"
+        "-framework VideoToolbox"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
+    )
+    install(TARGETS c11_publisher ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    install(FILES include/c11_publisher.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+    add_executable(c11-ios-publisher tools/publisher.c)
+    target_link_libraries(c11-ios-publisher PRIVATE c11_publisher)
+endif()
+
 enable_testing()
 add_executable(c11-ios-test tests/abi_test.c)
 target_link_libraries(c11-ios-test PRIVATE c11_ios)

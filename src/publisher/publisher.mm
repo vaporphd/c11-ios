@@ -1,0 +1,942 @@
+/*
+ * c11-ios — src/publisher/publisher.mm
+ * Copyright (c) 2026 Aleksey Cherkasskiy
+ * SPDX-License-Identifier: MIT
+ *
+ * libwebrtc publisher for the daemon's screen room. The device sends H.264
+ * Annex-B; this file decodes it with VideoToolbox and feeds the raw frames to
+ * libwebrtc, which re-encodes them for each viewer.
+ */
+
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
+#import <VideoToolbox/VideoToolbox.h>
+#import <WebRTC/WebRTC.h>
+
+#include <objc/runtime.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "c11_publisher.h"
+
+static char kViewerKey;
+
+@class C11PublisherImpl;
+
+#pragma mark - H.264 decoder
+
+@interface C11Decoder : NSObject
+@property(nonatomic, copy) void (^onFrame)(CVPixelBufferRef pixelBuffer, int64_t timestampNs);
+- (void)decodeAnnexB:(const uint8_t *)data length:(size_t)len timestampNs:(int64_t)ts;
+- (void)close;
+@end
+
+@interface C11Decoder ()
+- (BOOL)rebuildFormat;
+@end
+
+static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFrameRefCon,
+                               OSStatus status, VTDecodeInfoFlags infoFlags,
+                               CVImageBufferRef imageBuffer, CMTime presentationTimeStamp,
+                               CMTime presentationDuration);
+
+@implementation C11Decoder {
+    dispatch_queue_t _queue;
+    CMVideoFormatDescriptionRef _format;
+    VTDecompressionSessionRef _session;
+    uint8_t *_sps;
+    size_t _spsLen;
+    uint8_t *_pps;
+    size_t _ppsLen;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _queue = dispatch_queue_create("c11.publisher.decoder", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+
+static int next_start_code(const uint8_t *data, size_t len, size_t from, size_t *start,
+                           size_t *sc_len) {
+    for (size_t i = from; i + 3 <= len; i++) {
+        if (data[i] == 0 && data[i + 1] == 0) {
+            if (data[i + 2] == 1) {
+                *start = i;
+                *sc_len = 3;
+                return 1;
+            }
+            if (i + 3 < len && data[i + 2] == 0 && data[i + 3] == 1) {
+                *start = i;
+                *sc_len = 4;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+- (BOOL)rebuildFormat {
+    if (_sps == NULL || _pps == NULL || _spsLen == 0 || _ppsLen == 0) {
+        return NO;
+    }
+    if (_session != NULL) {
+        VTDecompressionSessionInvalidate(_session);
+        CFRelease(_session);
+        _session = NULL;
+    }
+    if (_format != NULL) {
+        CFRelease(_format);
+        _format = NULL;
+    }
+    const uint8_t *params[2] = {_sps, _pps};
+    size_t sizes[2] = {_spsLen, _ppsLen};
+    OSStatus status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        kCFAllocatorDefault, 2, params, sizes, 4, &_format);
+    if (status != noErr) {
+        return NO;
+    }
+    NSDictionary *attrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
+    };
+    VTDecompressionOutputCallbackRecord record = {c11_decoder_output, (__bridge void *)self};
+    status = VTDecompressionSessionCreate(kCFAllocatorDefault, _format, NULL,
+                                          (__bridge CFDictionaryRef)attrs, &record, &_session);
+    if (getenv("C11_PUBLISHER_DEBUG")) {
+        fprintf(stderr, "decoder: session status=%d\n", (int)status);
+    }
+    return status == noErr;
+}
+
+static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFrameRefCon,
+                               OSStatus status, VTDecodeInfoFlags infoFlags,
+                               CVImageBufferRef imageBuffer, CMTime presentationTimeStamp,
+                               CMTime presentationDuration) {
+    (void)infoFlags;
+    (void)presentationTimeStamp;
+    (void)presentationDuration;
+    C11Decoder *decoder = (__bridge C11Decoder *)decompressionOutputRefCon;
+    if (status != noErr || imageBuffer == NULL || decoder == nil) {
+        return;
+    }
+    CVPixelBufferRef pixel = (CVPixelBufferRef)CFRetain(imageBuffer);
+    int64_t ts = (int64_t)(uintptr_t)sourceFrameRefCon;
+    if (decoder.onFrame) {
+        decoder.onFrame(pixel, ts);
+    }
+    CFRelease(pixel);
+}
+
+- (void)decodeAnnexB:(const uint8_t *)data length:(size_t)len timestampNs:(int64_t)ts {
+    if (data == NULL || len < 5) {
+        return;
+    }
+    NSData *copy = [NSData dataWithBytes:data length:len];
+    dispatch_async(_queue, ^{
+        const uint8_t *bytes = (const uint8_t *)copy.bytes;
+        size_t total = copy.length;
+
+        /* Collect NAL units and pick up SPS/PPS. */
+        size_t pos = 0, start = 0, sc = 0;
+        int hasSPS = 0, hasPPS = 0, key = 0;
+        NSMutableData *avcc = [NSMutableData dataWithCapacity:total];
+        if (!next_start_code(bytes, total, 0, &start, &sc)) {
+            return;
+        }
+        pos = start + sc;
+        while (pos <= total) {
+            size_t nextStart = total, nextSc = 0;
+            if (!next_start_code(bytes, total, pos, &nextStart, &nextSc)) {
+                nextStart = total;
+            }
+            size_t nalLen = nextStart - pos;
+            if (nalLen >= 1) {
+                int type = bytes[pos] & 0x1f;
+                if (type == 7) {
+                    free(self->_sps);
+                    self->_sps = (uint8_t *)malloc(nalLen);
+                    memcpy(self->_sps, bytes + pos, nalLen);
+                    self->_spsLen = nalLen;
+                    hasSPS = 1;
+                } else if (type == 8) {
+                    free(self->_pps);
+                    self->_pps = (uint8_t *)malloc(nalLen);
+                    memcpy(self->_pps, bytes + pos, nalLen);
+                    self->_ppsLen = nalLen;
+                    hasPPS = 1;
+                } else if (type >= 1 && type <= 5) {
+                    if (type == 5) {
+                        key = 1;
+                    }
+                    uint32_t be = (uint32_t)nalLen;
+                    uint8_t hdr[4] = {(uint8_t)(be >> 24), (uint8_t)(be >> 16),
+                                      (uint8_t)(be >> 8), (uint8_t)be};
+                    [avcc appendBytes:hdr length:4];
+                    [avcc appendBytes:bytes + pos length:nalLen];
+                }
+            }
+            if (nextStart >= total) {
+                break;
+            }
+            pos = nextStart + nextSc;
+        }
+        (void)hasSPS;
+        (void)hasPPS;
+        if (getenv("C11_PUBLISHER_DEBUG")) {
+            fprintf(stderr, "decoder: nals=%zu avcc=%zu key=%d sps=%zu pps=%zu\n",
+                    (size_t)0, (size_t)avcc.length, key, self->_spsLen, self->_ppsLen);
+        }
+        if (self->_format == NULL || self->_session == NULL) {
+            if (![self rebuildFormat]) {
+                if (getenv("C11_PUBLISHER_DEBUG")) {
+                    fprintf(stderr, "decoder: format/session failed\n");
+                }
+                return;
+            }
+        }
+        if (avcc.length == 0) {
+            return;
+        }
+
+        CMBlockBufferRef block = NULL;
+        OSStatus st = CMBlockBufferCreateWithMemoryBlock(
+            kCFAllocatorDefault, NULL, avcc.length, kCFAllocatorDefault, NULL, 0, avcc.length,
+            kCMBlockBufferAssureMemoryNowFlag, &block);
+        if (st != noErr) {
+            return;
+        }
+        st = CMBlockBufferReplaceDataBytes(avcc.bytes, block, 0, avcc.length);
+        if (st != noErr) {
+            if (getenv("C11_PUBLISHER_DEBUG")) {
+                fprintf(stderr, "decoder: replace bytes status=%d\n", (int)st);
+            }
+            CFRelease(block);
+            return;
+        }
+        CMSampleBufferRef sample = NULL;
+        CMSampleTimingInfo timing = {
+            .duration = CMTimeMake(1, 30),
+            .presentationTimeStamp = CMTimeMake(ts + 1, 1000000000),
+            .decodeTimeStamp = kCMTimeInvalid,
+        };
+        size_t sampleSize = avcc.length;
+        st = CMSampleBufferCreateReady(kCFAllocatorDefault, block, self->_format, 1, 1, &timing, 1,
+                                       &sampleSize, &sample);
+        CFRelease(block);
+        if (st != noErr) {
+            if (getenv("C11_PUBLISHER_DEBUG")) {
+                fprintf(stderr, "decoder: sample status=%d\n", (int)st);
+            }
+            return;
+        }
+        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, true);
+        if (attachments != NULL && CFArrayGetCount(attachments) > 0) {
+            CFMutableDictionaryRef dict =
+                (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+            CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync,
+                                 key ? kCFBooleanFalse : kCFBooleanTrue);
+        }
+        VTDecodeFrameFlags flags = 0;
+        VTDecodeInfoFlags info = 0;
+        OSStatus dec = VTDecompressionSessionDecodeFrame(self->_session, sample, flags,
+                                                         (void *)(uintptr_t)ts, &info);
+        (void)dec;
+        (void)info;
+        CFRelease(sample);
+    });
+}
+
+- (void)close {
+    if (_queue) {
+        dispatch_sync(_queue, ^{
+            if (self->_session != NULL) {
+                VTDecompressionSessionInvalidate(self->_session);
+                CFRelease(self->_session);
+                self->_session = NULL;
+            }
+            if (self->_format != NULL) {
+                CFRelease(self->_format);
+                self->_format = NULL;
+            }
+        });
+    }
+    free(_sps);
+    _sps = NULL;
+    free(_pps);
+    _pps = NULL;
+}
+
+- (void)dealloc {
+    [self close];
+}
+@end
+
+#pragma mark - Capturer
+
+@interface C11Capturer : RTCVideoCapturer
+- (void)pushFrame:(RTCVideoFrame *)frame;
+@end
+
+@implementation C11Capturer
+- (void)pushFrame:(RTCVideoFrame *)frame {
+    [self.delegate capturer:self didCaptureVideoFrame:frame];
+}
+@end
+
+#pragma mark - Encoder factory
+
+/* The viewer offers H264 profile-level-id=640033 (packetization-mode=1), which
+ * the default factory does not advertise. Present the same profile so the
+ * answer keeps the video section. */
+@interface C11EncoderFactory : NSObject <RTCVideoEncoderFactory>
+@property(nonatomic, strong) RTCDefaultVideoEncoderFactory *inner;
+@end
+
+@implementation C11EncoderFactory
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _inner = [[RTCDefaultVideoEncoderFactory alloc] init];
+    }
+    return self;
+}
+
+- (NSArray<RTCVideoCodecInfo *> *)supportedCodecs {
+    NSMutableArray<RTCVideoCodecInfo *> *out = [NSMutableArray array];
+    for (RTCVideoCodecInfo *info in [RTCDefaultVideoEncoderFactory supportedCodecs]) {
+        if ([info.name isEqualToString:@"H264"]) {
+            NSMutableDictionary *params = [info.parameters mutableCopy]
+                                              ?: [NSMutableDictionary dictionary];
+            params[@"profile-level-id"] = @"640033";
+            params[@"packetization-mode"] = @"1";
+            params[@"level-asymmetry-allowed"] = @"1";
+            [out addObject:[[RTCVideoCodecInfo alloc] initWithName:@"H264" parameters:params]];
+        } else {
+            [out addObject:info];
+        }
+    }
+    return out;
+}
+
+- (id<RTCVideoEncoder>)createEncoder:(RTCVideoCodecInfo *)info {
+    return [self.inner createEncoder:info];
+}
+
+@end
+
+#pragma mark - Publisher
+
+@interface C11PublisherImpl : NSObject <RTCPeerConnectionDelegate>
+@property(nonatomic, assign) int width;
+@property(nonatomic, assign) int height;
+@property(nonatomic, assign) int fps;
+@property(nonatomic, copy) NSString *url;
+@property(nonatomic, strong) dispatch_queue_t queue;
+@property(nonatomic, strong) NSURLSession *session;
+@property(nonatomic, strong) NSURLSessionWebSocketTask *ws;
+@property(nonatomic, strong) RTCPeerConnectionFactory *factory;
+@property(nonatomic, strong) RTCVideoSource *source;
+@property(nonatomic, strong) RTCVideoTrack *track;
+@property(nonatomic, strong) C11Capturer *capturer;
+@property(nonatomic, strong) C11Decoder *decoder;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, RTCPeerConnection *> *peers;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<RTCIceCandidate *> *>
+    *pendingIce;
+@property(nonatomic, assign) BOOL connected;
+@property(nonatomic, assign) BOOL stopped;
+@property(nonatomic, assign) BOOL pattern;
+@property(nonatomic, assign) uint64_t frameCount;
+@property(nonatomic, strong) dispatch_source_t timer;
+@property(nonatomic, assign) c11_publisher_keyframe_fn onKeyframe;
+@property(nonatomic, assign) void *keyframeCtx;
+@end
+
+@interface C11PublisherImpl ()
+- (void)connect;
+- (void)scheduleReconnect;
+- (void)receiveLoop;
+- (void)handleMessage:(NSURLSessionWebSocketMessage *)message;
+- (void)handleOffer:(NSString *)viewer sdp:(NSString *)sdp;
+- (void)handleRemoteIce:(NSString *)viewer
+              candidate:(NSString *)candidate
+                 sdpMid:(NSString *)sdpMid
+                  mline:(int)mline;
+- (void)flushPendingIce:(NSString *)viewer pc:(RTCPeerConnection *)pc;
+- (void)closePeer:(NSString *)viewer;
+- (void)closeAllPeers;
+- (void)sendJSON:(NSDictionary *)message;
+- (void)pushPixelBuffer:(CVPixelBufferRef)pixelBuffer timestampNs:(int64_t)ts;
+- (void)renderPattern;
+- (void)startPattern;
+- (void)stopPattern;
+- (void)writeAnnexB:(const uint8_t *)data length:(size_t)len durationMs:(int)duration;
+- (void)stop;
+@end
+
+@implementation C11PublisherImpl
+
+- (instancetype)initWithURL:(NSString *)url
+                      width:(int)width
+                     height:(int)height
+                        fps:(int)fps
+                 onKeyframe:(c11_publisher_keyframe_fn)onKeyframe
+                        ctx:(void *)ctx {
+    self = [super init];
+    if (self) {
+        _url = [url copy];
+        _width = width;
+        _height = height;
+        _fps = fps;
+        _queue = dispatch_queue_create("c11.publisher", DISPATCH_QUEUE_SERIAL);
+        _peers = [NSMutableDictionary dictionary];
+        _pendingIce = [NSMutableDictionary dictionary];
+        _onKeyframe = onKeyframe;
+        _keyframeCtx = ctx;
+        C11EncoderFactory *encoders = [[C11EncoderFactory alloc] init];
+        RTCDefaultVideoDecoderFactory *decoders = [[RTCDefaultVideoDecoderFactory alloc] init];
+        _factory = [[RTCPeerConnectionFactory alloc] initWithEncoderFactory:encoders
+                                                             decoderFactory:decoders];
+        if (getenv("C11_PUBLISHER_DEBUG")) {
+            RTCRtpCapabilities *caps =
+                [_factory rtpSenderCapabilitiesForKind:kRTCMediaStreamTrackKindVideo];
+            NSMutableString *names = [NSMutableString string];
+            for (RTCRtpCodecCapability *codec in caps.codecs) {
+                [names appendFormat:@" %@/%d", codec.name, codec.clockRate];
+            }
+            fprintf(stderr, "publisher: sender codecs:%s\n", names.UTF8String);
+        }
+        _source = [_factory videoSourceForScreenCast:YES];
+        [_source adaptOutputFormatToWidth:width height:height fps:fps];
+        _capturer = [[C11Capturer alloc] init];
+        _capturer.delegate = _source;
+        _track = [_factory videoTrackWithSource:_source trackId:@"screen"];
+        _decoder = [[C11Decoder alloc] init];
+        __weak typeof(self) weakSelf = self;
+        _decoder.onFrame = ^(CVPixelBufferRef pixelBuffer, int64_t timestampNs) {
+          C11PublisherImpl *strong = weakSelf;
+          if (strong == nil) {
+              return;
+          }
+          [strong pushPixelBuffer:pixelBuffer timestampNs:timestampNs];
+        };
+        dispatch_async(_queue, ^{
+          [self connect];
+        });
+    }
+    return self;
+}
+
+- (void)pushPixelBuffer:(CVPixelBufferRef)pixelBuffer timestampNs:(int64_t)ts {
+    RTCCVPixelBuffer *buffer = [[RTCCVPixelBuffer alloc] initWithPixelBuffer:pixelBuffer];
+    RTCVideoFrame *frame = [[RTCVideoFrame alloc] initWithBuffer:buffer
+                                                        rotation:RTCVideoRotation_0
+                                                     timeStampNs:ts];
+    [_capturer pushFrame:frame];
+}
+
+- (void)pushBGRA:(CVPixelBufferRef)pixelBuffer timestampNs:(int64_t)ts {
+    [self pushPixelBuffer:pixelBuffer timestampNs:ts];
+}
+
+- (void)sendJSON:(NSDictionary *)message {
+    if (_ws == nil) {
+        return;
+    }
+    NSError *error = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:message options:0 error:&error];
+    if (data == nil) {
+        return;
+    }
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    NSURLSessionWebSocketMessage *msg =
+        [[NSURLSessionWebSocketMessage alloc] initWithString:text];
+    __weak typeof(self) weakSelf = self;
+    [_ws sendMessage:msg
+        completionHandler:^(NSError *sendError) {
+          C11PublisherImpl *strong = weakSelf;
+          if (strong == nil) {
+              return;
+          }
+          if (sendError != nil) {
+              dispatch_async(strong.queue, ^{
+                [strong scheduleReconnect];
+              });
+          } else if ([message[@"type"] isEqualToString:@"hello"]) {
+              strong.connected = YES;
+          }
+        }];
+}
+
+- (void)connect {
+    if (_stopped) {
+        return;
+    }
+    [self closeAllPeers];
+    _connected = NO;
+    NSURL *url = [NSURL URLWithString:_url];
+    if (url == nil) {
+        return;
+    }
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+    _session = [NSURLSession sessionWithConfiguration:cfg];
+    _ws = [_session webSocketTaskWithURL:url];
+    [_ws resume];
+    [self sendJSON:@{@"type" : @"hello", @"role" : @"publisher", @"version" : @2}];
+    [self sendJSON:@{
+        @"type" : @"state",
+        @"source" : @"c11",
+        @"width" : @(_width),
+        @"height" : @(_height),
+        @"fps" : @(_fps),
+    }];
+    [self receiveLoop];
+}
+
+- (void)scheduleReconnect {
+    if (_stopped) {
+        return;
+    }
+    _connected = NO;
+    [_ws cancel];
+    _ws = nil;
+    [_session invalidateAndCancel];
+    _session = nil;
+    [self closeAllPeers];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), _queue, ^{
+      [self connect];
+    });
+}
+
+- (void)receiveLoop {
+    if (_stopped || _ws == nil) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [_ws receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *message,
+                                               NSError *error) {
+      C11PublisherImpl *strong = weakSelf;
+      if (strong == nil) {
+          return;
+      }
+      dispatch_async(strong.queue, ^{
+        if (error != nil || message == nil) {
+            [strong scheduleReconnect];
+            return;
+        }
+        [strong handleMessage:message];
+        [strong receiveLoop];
+      });
+    }];
+}
+
+- (void)handleMessage:(NSURLSessionWebSocketMessage *)message {
+    NSData *data = nil;
+    if (message.type == NSURLSessionWebSocketMessageTypeData) {
+        data = message.data;
+    } else if (message.type == NSURLSessionWebSocketMessageTypeString) {
+        data = [message.string dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    if (data == nil) {
+        return;
+    }
+    NSError *error = nil;
+    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
+    if (![json isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    NSString *type = json[@"type"];
+    NSString *viewer = json[@"viewer"];
+    if ([type isEqualToString:@"offer"]) {
+        [self handleOffer:viewer sdp:json[@"sdp"]];
+    } else if ([type isEqualToString:@"ice"]) {
+        [self handleRemoteIce:viewer
+                    candidate:json[@"candidate"]
+                       sdpMid:json[@"sdpMid"]
+                      mline:(int)[json[@"sdpMLineIndex"] intValue]];
+    }
+}
+
+- (void)handleOffer:(NSString *)viewer sdp:(NSString *)sdp {
+    if (viewer == nil || sdp == nil) {
+        return;
+    }
+    [self closePeer:viewer];
+    RTCConfiguration *config = [[RTCConfiguration alloc] init];
+    config.sdpSemantics = RTCSdpSemanticsUnifiedPlan;
+    RTCMediaConstraints *constraints = [[RTCMediaConstraints alloc] initWithMandatoryConstraints:@{}
+                                                                             optionalConstraints:@{}];
+    RTCPeerConnection *pc = [_factory peerConnectionWithConfiguration:config
+                                                           constraints:constraints
+                                                              delegate:self];
+    if (pc == nil) {
+        return;
+    }
+    objc_setAssociatedObject(pc, &kViewerKey, viewer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (getenv("C11_PUBLISHER_DEBUG")) {
+        fprintf(stderr, "publisher: offer viewer=%s len=%zu\n%s\n", viewer.UTF8String, sdp.length,
+                sdp.UTF8String);
+    }
+    [pc addTrack:_track streamIds:@[ @"iosdrv-device" ]];
+    _peers[viewer] = pc;
+
+    __weak typeof(self) weakSelf = self;
+    RTCSessionDescription *remote =
+        [[RTCSessionDescription alloc] initWithType:RTCSdpTypeOffer sdp:sdp];
+    [pc setRemoteDescription:remote
+           completionHandler:^(NSError *error) {
+             C11PublisherImpl *strong = weakSelf;
+             if (strong == nil || error != nil) {
+                 return;
+             }
+             [pc answerForConstraints:constraints
+                    completionHandler:^(RTCSessionDescription *answer, NSError *answerError) {
+                      C11PublisherImpl *inner = weakSelf;
+                      if (inner == nil || answer == nil) {
+                          return;
+                      }
+                      [pc setLocalDescription:answer
+                            completionHandler:^(NSError *localError) {
+                              C11PublisherImpl *last = weakSelf;
+                              if (last == nil || localError != nil) {
+                                  return;
+                              }
+                              if (getenv("C11_PUBLISHER_DEBUG")) {
+                                  fprintf(stderr, "publisher: answer viewer=%s len=%zu\n%s\n",
+                                          viewer.UTF8String, answer.sdp.length,
+                                          answer.sdp.UTF8String);
+                              }
+                              [last sendJSON:@{
+                                  @"type" : @"answer",
+                                  @"viewer" : viewer,
+                                  @"sdp" : answer.sdp,
+                              }];
+                              [last flushPendingIce:viewer pc:pc];
+                            }];
+                    }];
+           }];
+}
+
+- (void)handleRemoteIce:(NSString *)viewer
+              candidate:(NSString *)candidate
+                 sdpMid:(NSString *)sdpMid
+                  mline:(int)mline {
+    if (viewer == nil || candidate == nil) {
+        return;
+    }
+    RTCIceCandidate *ice = [[RTCIceCandidate alloc] initWithSdp:candidate
+                                                  sdpMLineIndex:mline
+                                                         sdpMid:sdpMid ?: @"0"];
+    RTCPeerConnection *pc = _peers[viewer];
+    if (pc != nil) {
+        [pc addIceCandidate:ice
+            completionHandler:^(NSError *error) {
+              (void)error;
+            }];
+        return;
+    }
+    NSMutableArray *pending = _pendingIce[viewer];
+    if (pending == nil) {
+        pending = [NSMutableArray array];
+        _pendingIce[viewer] = pending;
+    }
+    [pending addObject:ice];
+}
+
+- (void)flushPendingIce:(NSString *)viewer pc:(RTCPeerConnection *)pc {
+    NSMutableArray *pending = _pendingIce[viewer];
+    if (pending == nil) {
+        return;
+    }
+    for (RTCIceCandidate *ice in pending) {
+        [pc addIceCandidate:ice
+            completionHandler:^(NSError *error) {
+              (void)error;
+            }];
+    }
+    [pending removeAllObjects];
+}
+
+- (void)closePeer:(NSString *)viewer {
+    RTCPeerConnection *pc = _peers[viewer];
+    if (pc != nil) {
+        [pc close];
+        [_peers removeObjectForKey:viewer];
+    }
+    [_pendingIce removeObjectForKey:viewer];
+}
+
+- (void)closeAllPeers {
+    for (RTCPeerConnection *pc in _peers.allValues) {
+        [pc close];
+    }
+    [_peers removeAllObjects];
+    [_pendingIce removeAllObjects];
+}
+
+#pragma mark RTCPeerConnectionDelegate
+
+- (void)peerConnection:(RTCPeerConnection *)peerConnection
+    didRemoveIceCandidates:(NSArray<RTCIceCandidate *> *)candidates {
+    (void)peerConnection;
+    (void)candidates;
+}
+
+- (void)peerConnection:(RTCPeerConnection *)peerConnection
+    didGenerateIceCandidate:(RTCIceCandidate *)candidate {
+    NSString *viewer = objc_getAssociatedObject(peerConnection, &kViewerKey);
+    if (viewer == nil) {
+        return;
+    }
+    dispatch_async(_queue, ^{
+      [self sendJSON:@{
+          @"type" : @"ice",
+          @"viewer" : viewer,
+          @"candidate" : candidate.sdp ?: @"",
+          @"sdpMid" : candidate.sdpMid ?: @"0",
+          @"sdpMLineIndex" : @(candidate.sdpMLineIndex),
+      }];
+    });
+}
+
+- (void)peerConnection:(RTCPeerConnection *)peerConnection
+    didChangeConnectionState:(RTCPeerConnectionState)newState {
+    (void)peerConnection;
+    (void)newState;
+}
+
+- (void)peerConnection:(RTCPeerConnection *)peerConnection
+    didChangeIceConnectionState:(RTCIceConnectionState)newState {
+    (void)peerConnection;
+    (void)newState;
+}
+
+- (void)peerConnection:(RTCPeerConnection *)peerConnection
+    didChangeIceGatheringState:(RTCIceGatheringState)newState {
+    (void)peerConnection;
+    (void)newState;
+}
+
+- (void)peerConnection:(RTCPeerConnection *)peerConnection
+    didChangeSignalingState:(RTCSignalingState)stateChanged {
+    (void)peerConnection;
+    (void)stateChanged;
+}
+
+- (void)peerConnection:(RTCPeerConnection *)peerConnection
+    didChangeStandardizedIceConnectionState:(RTCIceConnectionState)newState {
+    (void)peerConnection;
+    (void)newState;
+}
+
+- (void)peerConnection:(RTCPeerConnection *)peerConnection
+           didAddStream:(RTCMediaStream *)stream {
+    (void)peerConnection;
+    (void)stream;
+}
+
+- (void)peerConnection:(RTCPeerConnection *)peerConnection
+        didRemoveStream:(RTCMediaStream *)stream {
+    (void)peerConnection;
+    (void)stream;
+}
+
+- (void)peerConnection:(RTCPeerConnection *)peerConnection
+    didAddReceiver:(RTCRtpReceiver *)rtpReceiver
+           streams:(NSArray<RTCMediaStream *> *)mediaStreams {
+    (void)peerConnection;
+    (void)rtpReceiver;
+    (void)mediaStreams;
+}
+
+- (void)peerConnection:(RTCPeerConnection *)peerConnection
+    didRemoveReceiver:(RTCRtpReceiver *)rtpReceiver {
+    (void)peerConnection;
+    (void)rtpReceiver;
+}
+
+- (void)peerConnection:(RTCPeerConnection *)peerConnection
+    didOpenDataChannel:(RTCDataChannel *)dataChannel {
+    (void)peerConnection;
+    (void)dataChannel;
+}
+
+- (void)peerConnectionShouldNegotiate:(RTCPeerConnection *)peerConnection {
+    (void)peerConnection;
+}
+
+- (void)peerConnection:(RTCPeerConnection *)peerConnection
+    didChangeLocalCandidate:(RTCIceCandidate *)local
+           remoteCandidate:(RTCIceCandidate *)remote
+              lastReceivedMs:(int)lastDataReceivedMs
+                 changeReason:(NSString *)reason {
+    (void)peerConnection;
+    (void)local;
+    (void)remote;
+    (void)lastDataReceivedMs;
+    (void)reason;
+}
+
+#pragma mark Test pattern
+
+- (void)startPattern {
+    if (_timer != nil || _stopped) {
+        return;
+    }
+    uint64_t interval = NSEC_PER_SEC / (uint64_t)(_fps > 0 ? _fps : 30);
+    _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
+    dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 0), interval, interval / 4);
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(_timer, ^{
+      [weakSelf renderPattern];
+    });
+    dispatch_resume(_timer);
+}
+
+- (void)stopPattern {
+    if (_timer != nil) {
+        dispatch_source_cancel(_timer);
+        _timer = nil;
+    }
+}
+
+- (void)renderPattern {
+    if (_stopped) {
+        return;
+    }
+    int w = 640, h = 360;
+    NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+    CVPixelBufferRef pixel = NULL;
+    if (CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA,
+                            (__bridge CFDictionaryRef)attrs, &pixel) != kCVReturnSuccess) {
+        return;
+    }
+    CVPixelBufferLockBaseAddress(pixel, 0);
+    uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(pixel);
+    size_t stride = CVPixelBufferGetBytesPerRow(pixel);
+    uint32_t tick = (uint32_t)(_frameCount++ * 4 & 0xFF);
+    for (int y = 0; y < h; y++) {
+        uint8_t *row = base + (size_t)y * stride;
+        for (int x = 0; x < w; x++) {
+            uint8_t b = (uint8_t)((x + tick) & 0xFF);
+            uint8_t g = (uint8_t)((y * 255 / h) & 0xFF);
+            uint8_t r = (uint8_t)(tick);
+            row[x * 4 + 0] = b;
+            row[x * 4 + 1] = g;
+            row[x * 4 + 2] = r;
+            row[x * 4 + 3] = 255;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pixel, 0);
+    if (getenv("C11_PUBLISHER_DEBUG") && _frameCount < 3) {
+        fprintf(stderr, "publisher: pattern frame %llu\n", (unsigned long long)_frameCount);
+    }
+    [self pushPixelBuffer:pixel timestampNs:(int64_t)(_frameCount * 33 * NSEC_PER_MSEC)];
+    CVPixelBufferRelease(pixel);
+}
+
+- (void)writeAnnexB:(const uint8_t *)data length:(size_t)len durationMs:(int)duration {
+    (void)duration;
+    if (data == NULL || len == 0) {
+        return;
+    }
+    if (getenv("C11_PUBLISHER_DEBUG") && _frameCount < 3) {
+        fprintf(stderr, "publisher: write au len=%zu\n", len);
+    }
+    int64_t ts = (int64_t)(_frameCount++ * 33 * NSEC_PER_MSEC);
+    [_decoder decodeAnnexB:data length:len timestampNs:ts];
+}
+
+- (void)stop {
+    _stopped = YES;
+    [self stopPattern];
+    [self closeAllPeers];
+    [_decoder close];
+    [_ws cancel];
+    _ws = nil;
+    [_session invalidateAndCancel];
+    _session = nil;
+}
+
+@end
+
+#pragma mark - C ABI
+
+struct c11_publisher {
+    void *impl;
+};
+
+c11_publisher *c11_publisher_create(const char *signaling_url, int width, int height, int fps,
+                                    c11_publisher_keyframe_fn on_keyframe, void *ctx, char *err,
+                                    size_t errlen) {
+    if (signaling_url == NULL) {
+        snprintf(err, errlen, "publisher: no signaling URL");
+        return NULL;
+    }
+    NSString *url = [NSString stringWithUTF8String:signaling_url];
+    C11PublisherImpl *impl = [[C11PublisherImpl alloc] initWithURL:url
+                                                             width:width
+                                                            height:height
+                                                               fps:fps
+                                                        onKeyframe:on_keyframe
+                                                               ctx:ctx];
+    c11_publisher *publisher = (c11_publisher *)calloc(1, sizeof(*publisher));
+    if (publisher == NULL) {
+        return NULL;
+    }
+    publisher->impl = (void *)CFBridgingRetain(impl);
+    return publisher;
+}
+
+int c11_publisher_write(c11_publisher *publisher, const uint8_t *au, size_t len, int duration_ms) {
+    if (publisher == NULL || au == NULL || len == 0) {
+        return -1;
+    }
+    C11PublisherImpl *impl = (__bridge C11PublisherImpl *)publisher->impl;
+    NSData *copy = [NSData dataWithBytes:au length:len];
+    dispatch_async(impl.queue, ^{
+      [impl writeAnnexB:(const uint8_t *)copy.bytes length:copy.length durationMs:duration_ms];
+    });
+    return 0;
+}
+
+int c11_publisher_test_pattern(c11_publisher *publisher, int enabled) {
+    if (publisher == NULL) {
+        return -1;
+    }
+    C11PublisherImpl *impl = (__bridge C11PublisherImpl *)publisher->impl;
+    dispatch_async(impl.queue, ^{
+      impl.pattern = enabled != 0;
+      if (enabled) {
+          [impl startPattern];
+      } else {
+          [impl stopPattern];
+      }
+    });
+    return 0;
+}
+
+int c11_publisher_connected(c11_publisher *publisher) {
+    if (publisher == NULL) {
+        return 0;
+    }
+    C11PublisherImpl *impl = (__bridge C11PublisherImpl *)publisher->impl;
+    return impl.connected ? 1 : 0;
+}
+
+void c11_publisher_destroy(c11_publisher *publisher) {
+    if (publisher == NULL) {
+        return;
+    }
+    C11PublisherImpl *impl = (__bridge_transfer C11PublisherImpl *)publisher->impl;
+    dispatch_sync(impl.queue, ^{
+      [impl stop];
+    });
+    publisher->impl = NULL;
+    free(publisher);
+}
