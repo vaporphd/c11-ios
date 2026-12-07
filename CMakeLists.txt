@@ -80,6 +80,10 @@ if(EXISTS "${C11_IOS_WEBRTC_DIR}/WebRTC.framework")
 
     add_executable(c11-ios-publisher tools/publisher.c)
     target_link_libraries(c11-ios-publisher PRIVATE c11_publisher)
+
+    add_executable(c11-publisher-test tests/publisher_test.c)
+    target_link_libraries(c11-publisher-test PRIVATE c11_publisher)
+    add_test(NAME publisher COMMAND c11-publisher-test)
 endif()
 
 enable_testing()

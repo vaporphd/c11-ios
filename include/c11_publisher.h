@@ -37,6 +37,44 @@ int c11_publisher_test_pattern(c11_publisher *publisher, int enabled);
 /* 1 once the publisher is connected to the signaling socket. */
 int c11_publisher_connected(c11_publisher *publisher);
 
+/* Per-viewer counters, refreshed from libwebrtc's outbound-rtp statistics. */
+#define C11_PUBLISHER_MAX_VIEWERS 4
+#define C11_PUBLISHER_ID_MAX 32
+#define C11_PUBLISHER_LIMIT_MAX 24
+
+typedef struct c11_publisher_viewer_stats {
+    char id[C11_PUBLISHER_ID_MAX];
+    int connected; /* the viewer's peer connection is connected */
+    uint64_t bytes_sent;
+    uint64_t packets_sent;
+    uint64_t frames_encoded;
+    uint64_t keyframes;
+    double fps; /* framesPerSecond over the last second */
+    int width;
+    int height;
+    /* qualityLimitationReason: "none", "bandwidth", "cpu" or "other". */
+    char limitation[C11_PUBLISHER_LIMIT_MAX];
+} c11_publisher_viewer_stats;
+
+typedef struct c11_publisher_stats {
+    int connected; /* signaling socket is up */
+    int viewers;   /* peer connections known to the publisher */
+    int viewer_count;
+    uint64_t written;  /* access units accepted */
+    uint64_t decoded;  /* frames produced by the decoder */
+    uint64_t pushed;   /* frames handed to libwebrtc */
+    uint64_t keyframes;
+    uint64_t bytes_sent;
+    uint64_t packets_sent;
+    uint64_t frames_encoded;
+    double fps;
+    c11_publisher_viewer_stats viewer[C11_PUBLISHER_MAX_VIEWERS];
+} c11_publisher_stats;
+
+/* Copies the latest stats snapshot. Safe from any thread; the snapshot is
+ * refreshed every two seconds. Returns 0, or -1 when publisher or out is NULL. */
+int c11_publisher_get_stats(c11_publisher *publisher, c11_publisher_stats *out);
+
 void c11_publisher_destroy(c11_publisher *publisher);
 
 #ifdef __cplusplus

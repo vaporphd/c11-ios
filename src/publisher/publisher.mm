@@ -16,6 +16,7 @@
 #import <WebRTC/WebRTC.h>
 
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -380,6 +381,26 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 }
 @end
 
+#pragma mark - Stats snapshot
+
+/* One viewer's latest outbound-rtp counters. The publisher queue produces
+ * these; c11_publisher_get_stats reads them under a mutex. */
+@interface C11ViewerSnapshot : NSObject
+@property(nonatomic, copy) NSString *viewer;
+@property(nonatomic, assign) BOOL connected;
+@property(nonatomic, assign) uint64_t bytesSent;
+@property(nonatomic, assign) uint64_t packetsSent;
+@property(nonatomic, assign) uint64_t framesEncoded;
+@property(nonatomic, assign) uint64_t keyframes;
+@property(nonatomic, assign) double fps;
+@property(nonatomic, assign) int width;
+@property(nonatomic, assign) int height;
+@property(nonatomic, copy) NSString *limitation;
+@end
+
+@implementation C11ViewerSnapshot
+@end
+
 #pragma mark - Publisher
 
 @interface C11PublisherImpl : NSObject <RTCPeerConnectionDelegate>
@@ -409,8 +430,10 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 @property(nonatomic, assign) int64_t auTimestampNs;
 @property(nonatomic, assign) uint64_t decodedCount;
 @property(nonatomic, assign) uint64_t pushedCount;
+@property(nonatomic, assign) uint64_t writtenCount;
 @property(nonatomic, strong) dispatch_source_t timer;
 @property(nonatomic, strong) dispatch_source_t statsTimer;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, C11ViewerSnapshot *> *viewerStats;
 @property(nonatomic, assign) c11_publisher_keyframe_fn onKeyframe;
 @property(nonatomic, assign) void *keyframeCtx;
 @end
@@ -435,12 +458,15 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 - (void)renderPattern;
 - (void)startPattern;
 - (void)startStats;
+- (void)snapshotStats:(c11_publisher_stats *)out;
 - (void)stopPattern;
 - (void)writeAnnexB:(const uint8_t *)data length:(size_t)len durationMs:(int)duration;
 - (void)stop;
 @end
 
-@implementation C11PublisherImpl
+@implementation C11PublisherImpl {
+    pthread_mutex_t _statsMu;
+}
 
 - (instancetype)initWithURL:(NSString *)url
                       width:(int)width
@@ -459,6 +485,8 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         _pendingIce = [NSMutableDictionary dictionary];
         _pendingLocal = [NSMutableDictionary dictionary];
         _answered = [NSMutableSet set];
+        _viewerStats = [NSMutableDictionary dictionary];
+        pthread_mutex_init(&_statsMu, NULL);
         _onKeyframe = onKeyframe;
         _keyframeCtx = ctx;
         C11EncoderFactory *encoders = [[C11EncoderFactory alloc] init];
@@ -489,14 +517,12 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
           if (strong == nil) {
               return;
           }
-          strong.decodedCount++;
+          __atomic_add_fetch(&strong->_decodedCount, 1, __ATOMIC_RELAXED);
           [strong pushPixelBuffer:pixelBuffer timestampNs:timestampNs];
         };
         dispatch_async(_queue, ^{
+          [self startStats];
           [self connect];
-          if (getenv("C11_PUBLISHER_DEBUG")) {
-              [self startStats];
-          }
         });
     }
     return self;
@@ -505,7 +531,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 - (void)pushPixelBuffer:(CVPixelBufferRef)pixelBuffer timestampNs:(int64_t)ts {
     static uint64_t pushed;
     pushed++;
-    _pushedCount++;
+    __atomic_add_fetch(&_pushedCount, 1, __ATOMIC_RELAXED);
     if (getenv("C11_PUBLISHER_DEBUG") && (pushed % 30) == 0) {
         fprintf(stderr, "publisher: pushed %llu frames\n", (unsigned long long)pushed);
     }
@@ -772,6 +798,9 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         [_peers removeObjectForKey:viewer];
     }
     [_pendingIce removeObjectForKey:viewer];
+    pthread_mutex_lock(&_statsMu);
+    [_viewerStats removeObjectForKey:viewer];
+    pthread_mutex_unlock(&_statsMu);
     [_pendingLocal removeObjectForKey:viewer];
     [_answered removeObject:viewer];
 }
@@ -903,30 +932,40 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 
 #pragma mark Test pattern
 
+/* Polls outbound-rtp every two seconds and keeps one snapshot per viewer.
+ * /health reads the snapshots, so the poller runs whether or not debug logging
+ * is on. */
 - (void)startStats {
     if (_statsTimer != nil) {
         return;
     }
     _statsTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
-    dispatch_source_set_timer(_statsTimer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
-                              5 * NSEC_PER_SEC, NSEC_PER_SEC);
+    dispatch_source_set_timer(_statsTimer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                              2 * NSEC_PER_SEC, NSEC_PER_SEC);
     __weak typeof(self) weakSelf = self;
     dispatch_source_set_event_handler(_statsTimer, ^{
       C11PublisherImpl *strong = weakSelf;
       if (strong == nil) {
           return;
       }
-      for (NSString *viewer in strong.peers.allKeys) {
-          RTCPeerConnection *pc = strong.peers[viewer];
+      NSDictionary<NSString *, RTCPeerConnection *> *peers = [strong.peers copy];
+      NSMutableSet<NSString *> *live = [NSMutableSet setWithArray:peers.allKeys];
+      pthread_mutex_lock(&strong->_statsMu);
+      for (NSString *gone in strong.viewerStats.allKeys) {
+          if (![live containsObject:gone]) {
+              [strong.viewerStats removeObjectForKey:gone];
+          }
+      }
+      pthread_mutex_unlock(&strong->_statsMu);
+
+      BOOL debug = getenv("C11_PUBLISHER_DEBUG") != NULL;
+      for (NSString *viewer in peers) {
+          RTCPeerConnection *pc = peers[viewer];
           [pc statisticsWithCompletionHandler:^(RTCStatisticsReport *report) {
-            fprintf(stderr,
-                    "publisher: rate written=%llu decoded=%llu pushed=%llu "
-                    "source=%llu srcsize=%dx%d\n",
-                    (unsigned long long)strong.frameCount,
-                    (unsigned long long)strong.decodedCount,
-                    (unsigned long long)strong.pushedCount,
-                    (unsigned long long)strong.probe.frames, strong.probe.width,
-                    strong.probe.height);
+            C11ViewerSnapshot *snap = [[C11ViewerSnapshot alloc] init];
+            snap.viewer = viewer;
+            snap.connected = pc.connectionState == RTCPeerConnectionStateConnected;
+            snap.limitation = @"none";
             for (RTCStatistics *stat in report.statistics.allValues) {
                 if (![stat.type isEqualToString:@"outbound-rtp"]) {
                     continue;
@@ -934,22 +973,96 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
                 NSNumber *bytes = (NSNumber *)stat.values[@"bytesSent"];
                 NSNumber *packets = (NSNumber *)stat.values[@"packetsSent"];
                 NSNumber *frames = (NSNumber *)stat.values[@"framesEncoded"];
-                        NSNumber *fps = (NSNumber *)stat.values[@"framesPerSecond"];
+                NSNumber *keys = (NSNumber *)stat.values[@"keyFramesEncoded"];
+                NSNumber *fps = (NSNumber *)stat.values[@"framesPerSecond"];
                 NSNumber *w = (NSNumber *)stat.values[@"frameWidth"];
                 NSNumber *h = (NSNumber *)stat.values[@"frameHeight"];
-                NSNumber *limit = (NSNumber *)stat.values[@"qualityLimitationResolutionChanges"];
                 NSString *reason = (NSString *)stat.values[@"qualityLimitationReason"];
-                fprintf(stderr,
-                        "publisher: stats viewer=%s bytes=%lld packets=%lld frames=%lld "
-                        "fps=%.1f size=%lldx%lld reason=%s reschanges=%lld\n",
-                        viewer.UTF8String, bytes.longLongValue, packets.longLongValue,
-                        frames.longLongValue, fps.doubleValue, w.longLongValue,
-                        h.longLongValue, reason.UTF8String ?: "-", limit.longLongValue);
+                snap.bytesSent = bytes.unsignedLongLongValue;
+                snap.packetsSent = packets.unsignedLongLongValue;
+                snap.framesEncoded = frames.unsignedLongLongValue;
+                snap.keyframes = keys.unsignedLongLongValue;
+                snap.fps = fps.doubleValue;
+                snap.width = w.intValue;
+                snap.height = h.intValue;
+                if (reason != nil) {
+                    snap.limitation = reason;
+                }
             }
+            C11PublisherImpl *inner = weakSelf;
+            if (inner == nil) {
+                return;
+            }
+            dispatch_async(inner.queue, ^{
+              /* The peer may have been replaced while the report was in
+               * flight; drop a snapshot for a connection nobody owns. */
+              if (inner.peers[viewer] != pc) {
+                  return;
+              }
+              pthread_mutex_lock(&inner->_statsMu);
+              inner.viewerStats[viewer] = snap;
+              pthread_mutex_unlock(&inner->_statsMu);
+              if (debug) {
+                  fprintf(stderr,
+                          "publisher: stats viewer=%s bytes=%llu packets=%llu "
+                          "frames=%llu keys=%llu fps=%.1f size=%dx%d reason=%s "
+                          "written=%llu decoded=%llu pushed=%llu source=%llu\n",
+                          viewer.UTF8String, snap.bytesSent, snap.packetsSent,
+                          snap.framesEncoded, snap.keyframes, snap.fps, snap.width,
+                          snap.height, snap.limitation.UTF8String,
+                          (unsigned long long)__atomic_load_n(&inner->_writtenCount,
+                                                             __ATOMIC_RELAXED),
+                          (unsigned long long)__atomic_load_n(&inner->_decodedCount,
+                                                             __ATOMIC_RELAXED),
+                          (unsigned long long)__atomic_load_n(&inner->_pushedCount,
+                                                             __ATOMIC_RELAXED),
+                          (unsigned long long)inner.probe.frames);
+              }
+            });
           }];
       }
     });
     dispatch_resume(_statsTimer);
+}
+
+
+- (void)snapshotStats:(c11_publisher_stats *)out {
+    memset(out, 0, sizeof(*out));
+    out->connected = _connected ? 1 : 0;
+    out->written = __atomic_load_n(&_writtenCount, __ATOMIC_RELAXED);
+    out->decoded = __atomic_load_n(&_decodedCount, __ATOMIC_RELAXED);
+    out->pushed = __atomic_load_n(&_pushedCount, __ATOMIC_RELAXED);
+
+    pthread_mutex_lock(&_statsMu);
+    NSArray<C11ViewerSnapshot *> *snaps =
+        [_viewerStats.allValues sortedArrayUsingComparator:^NSComparisonResult(
+                                      C11ViewerSnapshot *a, C11ViewerSnapshot *b) {
+          return [a.viewer compare:b.viewer];
+        }];
+    out->viewers = (int)snaps.count;
+    for (C11ViewerSnapshot *snap in snaps) {
+        out->keyframes += snap.keyframes;
+        out->bytes_sent += snap.bytesSent;
+        out->packets_sent += snap.packetsSent;
+        out->frames_encoded += snap.framesEncoded;
+        out->fps += snap.fps;
+        if (out->viewer_count >= C11_PUBLISHER_MAX_VIEWERS) {
+            continue;
+        }
+        c11_publisher_viewer_stats *dst = &out->viewer[out->viewer_count++];
+        snprintf(dst->id, sizeof(dst->id), "%s", snap.viewer.UTF8String ?: "");
+        dst->connected = snap.connected ? 1 : 0;
+        dst->bytes_sent = snap.bytesSent;
+        dst->packets_sent = snap.packetsSent;
+        dst->frames_encoded = snap.framesEncoded;
+        dst->keyframes = snap.keyframes;
+        dst->fps = snap.fps;
+        dst->width = snap.width;
+        dst->height = snap.height;
+        snprintf(dst->limitation, sizeof(dst->limitation), "%s",
+                 snap.limitation.UTF8String ?: "none");
+    }
+    pthread_mutex_unlock(&_statsMu);
 }
 
 - (void)startPattern {
@@ -1013,6 +1126,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         return;
     }
     _frameCount++;
+    __atomic_add_fetch(&_writtenCount, 1, __ATOMIC_RELAXED);
     if (getenv("C11_PUBLISHER_DEBUG") && (_frameCount % 30) == 0) {
         fprintf(stderr, "publisher: wrote %llu AUs (last %zu bytes)\n",
                 (unsigned long long)_frameCount, len);
@@ -1088,6 +1202,15 @@ int c11_publisher_write(c11_publisher *publisher, const uint8_t *au, size_t len,
     dispatch_async(impl.queue, ^{
       [impl writeAnnexB:(const uint8_t *)copy.bytes length:copy.length durationMs:duration_ms];
     });
+    return 0;
+}
+
+int c11_publisher_get_stats(c11_publisher *publisher, c11_publisher_stats *out) {
+    if (publisher == NULL || out == NULL) {
+        return -1;
+    }
+    C11PublisherImpl *impl = (__bridge C11PublisherImpl *)publisher->impl;
+    [impl snapshotStats:out];
     return 0;
 }
 
