@@ -14,6 +14,7 @@
 #include "axp.h"
 #include "process.h"
 #include "apps.h"
+#include "control.h"
 #include "crash.h"
 #include "hid.h"
 #include "service.h"
@@ -684,6 +685,30 @@ void c11_ios_screenshot_free(char *png) { free(png); }
 
 void c11_ios_screenshot_session_close(c11_ios_screenshot_session *session) {
     screenshot_session_close((screenshot_session *)session);
+}
+
+int c11_ios_control_start(c11_ios *ios, const char *udid, const char *addr,
+                          c11_ios_control **control) {
+    if (ios == NULL || udid == NULL || addr == NULL || control == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    *control = NULL;
+    char err[512] = {0};
+    control_server *server = control_start(udid, addr, err, sizeof(err));
+    if (server == NULL) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    *control = (c11_ios_control *)server;
+    return C11_IOS_OK;
+}
+
+int c11_ios_control_port(c11_ios_control *control) {
+    return control_port((control_server *)control);
+}
+
+void c11_ios_control_stop(c11_ios_control *control) {
+    control_stop((control_server *)control);
 }
 
 int c11_ios_hid_session_open(c11_ios *ios, const char *udid, c11_ios_hid_session **session) {

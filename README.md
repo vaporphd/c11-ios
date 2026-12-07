@@ -15,8 +15,26 @@ behaviour are the reference; the code here is written from scratch.
 | M1-diff | compare list/services with go-ios | list done |
 | M3 | CoreDevice services, instruments, AX | screen capture, process list, launch/terminate work; DTX live; `c11-ios-ax` walks the accessibility tree; `c11-ios-axp` reads AXP frames |
 | M4 | installationproxy, install/uninstall | list, uninstall, AFC read/write (87 KB IPA round trip) and Install all work live |
-| M5 | device process: HID, RTP, HTTP Control API | HID live: Indigo digitizer taps, Indigo buttons, keyboard over RSD; HTTP Control API next |
+| M5 | device process: HID, RTP, HTTP Control API | HID live (Indigo digitizer, buttons, keyboard); HTTP Control API phase 1 live: `/health`, `/touch`, `/button`, `/key`, `/text`, `/screenshot`, `/apps` |
 | M6 | WebRTC publisher (libwebrtc) | not started |
+
+## Control API
+
+`c11-ios-control <udid> [host:port]` serves a loopback HTTP/1.1 API:
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/health` | — | `{"status":"ok","uptime":N,"version":"..."}` |
+| GET | `/screenshot` | — | PNG |
+| GET | `/apps` | — | `[{"bundle_id","name","version"}]` |
+| POST | `/button` | `{"name":"home","state":"press"}` | 204 |
+| POST | `/touch` | `{"type":"contact\|release\|tap","x":0..65535,"y":0..65535}` | 204 |
+| POST | `/key` | `{"usages":[4,5]}` | 204 |
+| POST | `/text` | `{"text":"ASCII"}` | 204 |
+
+Errors are `{"error":"..."}` with 400/404/405/503. Device calls are serialized;
+the HID session opens on first input (the first touch pays a ~1 s digitizer
+warm-up). `/tree`, `/syslog`, `/crash` and app control are the next phase.
 
 ## Build
 

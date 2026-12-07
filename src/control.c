@@ -1,0 +1,857 @@
+/*
+ * c11-ios — src/control.c
+ * Copyright (c) 2026 Aleksey Cherkasskiy
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "control.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "apps.h"
+#include "hid.h"
+#include "screenshot.h"
+
+#define MAX_HEADER 65536
+#define MAX_BODY (1024 * 1024)
+
+struct control_server {
+    char udid[128];
+    int listen_fd;
+    int port;
+    pthread_t accept_thread;
+    pthread_mutex_t mu;
+    pthread_cond_t done;
+    int refs;
+    int stopping;
+    time_t started;
+    hid_session *hid;
+    screenshot_session *shot;
+};
+
+typedef struct {
+    control_server *server;
+    int fd;
+} client_arg;
+
+static int write_all(int fd, const void *data, size_t len) {
+    const char *p = data;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static const char *status_reason(int status) {
+    switch (status) {
+    case 200: return "OK";
+    case 204: return "No Content";
+    case 400: return "Bad Request";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 413: return "Payload Too Large";
+    case 500: return "Internal Server Error";
+    case 503: return "Service Unavailable";
+    default: return "Error";
+    }
+}
+
+static void send_response(int fd, int status, const char *content_type, const char *body,
+                          size_t len) {
+    char header[512];
+    int n = snprintf(header, sizeof(header),
+                     "HTTP/1.1 %d %s\r\n"
+                     "Content-Type: %s\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Cache-Control: no-store\r\n"
+                     "Connection: close\r\n"
+                     "\r\n",
+                     status, status_reason(status),
+                     content_type ? content_type : "application/json", len);
+    if (n <= 0) {
+        return;
+    }
+    if (write_all(fd, header, (size_t)n) != 0) {
+        return;
+    }
+    if (len > 0) {
+        (void)write_all(fd, body, len);
+    }
+}
+
+static void send_error(int fd, int status, const char *message) {
+    json_writer w;
+    jw_init(&w);
+    jw_object_open(&w);
+    jw_element(&w);
+    jw_key(&w, "error");
+    jw_string(&w, message);
+    jw_object_close(&w);
+    send_response(fd, status, "application/json", w.buf, w.len);
+    jw_free(&w);
+}
+
+static void send_json(int fd, int status, json_writer *w) {
+    send_response(fd, status, "application/json", w->buf, w->len);
+}
+
+static size_t find_header_end(const char *data, size_t len) {
+    for (size_t i = 0; i + 3 < len; i++) {
+        if (data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n') {
+            return i + 4;
+        }
+    }
+    return 0;
+}
+
+static int ci_equal(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int control_parse_request(const char *data, size_t len, control_request *req, char *err,
+                          size_t errlen) {
+    memset(req, 0, sizeof(*req));
+    size_t header_end = find_header_end(data, len);
+    if (header_end == 0) {
+        snprintf(err, errlen, "incomplete headers");
+        return -1;
+    }
+
+    const char *line_end = NULL;
+    for (size_t i = 0; i + 1 < header_end; i++) {
+        if (data[i] == '\r' && data[i + 1] == '\n') {
+            line_end = data + i;
+            break;
+        }
+    }
+    if (line_end == NULL) {
+        snprintf(err, errlen, "bad request line");
+        return -1;
+    }
+
+    /* METHOD SP TARGET SP VERSION */
+    const char *p = data;
+    const char *sp1 = memchr(p, ' ', (size_t)(line_end - p));
+    if (sp1 == NULL) {
+        snprintf(err, errlen, "bad request line");
+        return -1;
+    }
+    size_t method_len = (size_t)(sp1 - p);
+    if (method_len == 0 || method_len >= sizeof(req->method)) {
+        snprintf(err, errlen, "bad method");
+        return -1;
+    }
+    memcpy(req->method, p, method_len);
+    req->method[method_len] = '\0';
+
+    const char *target = sp1 + 1;
+    const char *sp2 = memchr(target, ' ', (size_t)(line_end - target));
+    if (sp2 == NULL) {
+        snprintf(err, errlen, "bad request line");
+        return -1;
+    }
+    size_t target_len = (size_t)(sp2 - target);
+    if (target_len == 0 || target_len >= sizeof(req->path) + sizeof(req->query)) {
+        snprintf(err, errlen, "target too long");
+        return -1;
+    }
+    const char *q = memchr(target, '?', target_len);
+    size_t path_len = q ? (size_t)(q - target) : target_len;
+    if (path_len >= sizeof(req->path)) {
+        snprintf(err, errlen, "path too long");
+        return -1;
+    }
+    memcpy(req->path, target, path_len);
+    req->path[path_len] = '\0';
+    if (q != NULL) {
+        size_t query_len = target_len - path_len - 1;
+        if (query_len >= sizeof(req->query)) {
+            snprintf(err, errlen, "query too long");
+            return -1;
+        }
+        memcpy(req->query, q + 1, query_len);
+        req->query[query_len] = '\0';
+    }
+
+    const char *version = sp2 + 1;
+    int http11 = (size_t)(line_end - version) == 8 && memcmp(version, "HTTP/1.1", 8) == 0;
+    req->keep_alive = http11;
+
+    size_t content_length = 0;
+    const char *h = line_end + 2;
+    while (h + 1 < data + header_end - 2) {
+        const char *eol = NULL;
+        for (const char *i = h; i + 1 < data + header_end; i++) {
+            if (i[0] == '\r' && i[1] == '\n') {
+                eol = i;
+                break;
+            }
+        }
+        if (eol == NULL || eol == h) {
+            break;
+        }
+        const char *colon = memchr(h, ':', (size_t)(eol - h));
+        if (colon != NULL) {
+            const char *value = colon + 1;
+            while (value < eol && (*value == ' ' || *value == '\t')) {
+                value++;
+            }
+            const char *vstart = value;
+            while (value < eol && *value != ' ' && *value != '\t' && *value != '\r') {
+                value++;
+            }
+            size_t n = (size_t)(value - vstart);
+            size_t name_len = (size_t)(colon - h);
+            if (name_len == 14 && ci_equal(h, "content-length", 14)) {
+                char tmp[16];
+                if (n == 0 || n >= sizeof(tmp)) {
+                    snprintf(err, errlen, "bad content-length");
+                    return -1;
+                }
+                memcpy(tmp, vstart, n);
+                tmp[n] = '\0';
+                char *end = NULL;
+                unsigned long long cl = strtoull(tmp, &end, 10);
+                if (end == tmp || *end != '\0' || cl > MAX_BODY) {
+                    snprintf(err, errlen, "bad content-length");
+                    return -1;
+                }
+                content_length = (size_t)cl;
+                req->has_content_length = 1;
+            } else if (name_len == 10 && ci_equal(h, "connection", 10)) {
+                if (n == 5 && ci_equal(vstart, "close", 5)) {
+                    req->keep_alive = 0;
+                } else if (n == 10 && ci_equal(vstart, "keep-alive", 10)) {
+                    req->keep_alive = 1;
+                }
+            }
+        }
+        h = eol + 2;
+    }
+
+    req->content_length = content_length;
+    size_t available = len - header_end;
+    req->body = data + header_end;
+    req->body_len = available < content_length ? available : content_length;
+    req->incomplete = available < content_length;
+    return 0;
+}
+
+json_value *control_json_body(const control_request *req, char *err, size_t errlen) {
+    if (req->body_len == 0) {
+        snprintf(err, errlen, "empty body");
+        return NULL;
+    }
+    return json_parse(req->body, req->body_len, err, errlen);
+}
+
+static hid_session *device_hid(control_server *s, char *err, size_t errlen) {
+    if (s->hid != NULL) {
+        return s->hid;
+    }
+    s->hid = hid_session_open(s->udid, err, errlen);
+    return s->hid;
+}
+
+static screenshot_session *device_shot(control_server *s, char *err, size_t errlen) {
+    if (s->shot != NULL) {
+        return s->shot;
+    }
+    s->shot = screenshot_session_open(s->udid, err, errlen);
+    return s->shot;
+}
+
+static int parse_uint16(const json_value *v, uint16_t *out) {
+    int n = 0;
+    if (json_int(v, &n) != 0 || n < 0 || n > 65535) {
+        return -1;
+    }
+    *out = (uint16_t)n;
+    return 0;
+}
+
+static void handle_button(control_server *s, int fd, const control_request *req) {
+    char err[512] = {0};
+    json_value *body = control_json_body(req, err, sizeof(err));
+    if (body == NULL) {
+        send_error(fd, 400, err);
+        return;
+    }
+    const char *name = json_string(json_get(body, "name"));
+    const char *state = json_string(json_get(body, "state"));
+    if (name == NULL) {
+        json_free(body);
+        send_error(fd, 400, "name is required");
+        return;
+    }
+    if (state == NULL) {
+        state = "press";
+    }
+    pthread_mutex_lock(&s->mu);
+    hid_session *hid = device_hid(s, err, sizeof(err));
+    int rc = hid ? hid_session_button(hid, name, state, err, sizeof(err)) : -1;
+    pthread_mutex_unlock(&s->mu);
+    json_free(body);
+    if (rc != 0) {
+        send_error(fd, 503, err);
+        return;
+    }
+    send_response(fd, 204, "application/json", "", 0);
+}
+
+static void handle_touch(control_server *s, int fd, const control_request *req) {
+    char err[512] = {0};
+    json_value *body = control_json_body(req, err, sizeof(err));
+    if (body == NULL) {
+        send_error(fd, 400, err);
+        return;
+    }
+    const char *type = json_string(json_get(body, "type"));
+    uint16_t x = 0, y = 0;
+    int touch_type = -1;
+    if (type != NULL && strcmp(type, "contact") == 0) {
+        touch_type = 0;
+    } else if (type != NULL && strcmp(type, "release") == 0) {
+        touch_type = 1;
+    } else if (type != NULL && strcmp(type, "tap") == 0) {
+        touch_type = 2;
+    }
+    if (touch_type < 0 || parse_uint16(json_get(body, "x"), &x) != 0 ||
+        parse_uint16(json_get(body, "y"), &y) != 0) {
+        json_free(body);
+        send_error(fd, 400, "type, x and y are required");
+        return;
+    }
+    pthread_mutex_lock(&s->mu);
+    hid_session *hid = device_hid(s, err, sizeof(err));
+    int rc = hid ? hid_session_touch(hid, touch_type, x, y, err, sizeof(err)) : -1;
+    pthread_mutex_unlock(&s->mu);
+    json_free(body);
+    if (rc != 0) {
+        send_error(fd, 503, err);
+        return;
+    }
+    send_response(fd, 204, "application/json", "", 0);
+}
+
+static void handle_key(control_server *s, int fd, const control_request *req) {
+    char err[512] = {0};
+    json_value *body = control_json_body(req, err, sizeof(err));
+    if (body == NULL) {
+        send_error(fd, 400, err);
+        return;
+    }
+    const json_value *usages = json_get(body, "usages");
+    if (usages != NULL && usages->type != JSON_ARRAY) {
+        json_free(body);
+        send_error(fd, 400, "usages must be an array");
+        return;
+    }
+    uint16_t *list = NULL;
+    size_t count = 0;
+    if (usages != NULL) {
+        count = usages->item_count;
+        list = calloc(count ? count : 1, sizeof(*list));
+        if (list == NULL) {
+            json_free(body);
+            send_error(fd, 500, "out of memory");
+            return;
+        }
+        for (size_t i = 0; i < count; i++) {
+            int n = 0;
+            if (json_int(usages->items[i], &n) != 0 || n < 0 || n > 65535) {
+                free(list);
+                json_free(body);
+                send_error(fd, 400, "bad usage");
+                return;
+            }
+            list[i] = (uint16_t)n;
+        }
+    }
+    pthread_mutex_lock(&s->mu);
+    hid_session *hid = device_hid(s, err, sizeof(err));
+    int rc = hid ? hid_session_key(hid, list, count, err, sizeof(err)) : -1;
+    pthread_mutex_unlock(&s->mu);
+    free(list);
+    json_free(body);
+    if (rc != 0) {
+        send_error(fd, 503, err);
+        return;
+    }
+    send_response(fd, 204, "application/json", "", 0);
+}
+
+static void handle_text(control_server *s, int fd, const control_request *req) {
+    char err[512] = {0};
+    json_value *body = control_json_body(req, err, sizeof(err));
+    if (body == NULL) {
+        send_error(fd, 400, err);
+        return;
+    }
+    const char *text = json_string(json_get(body, "text"));
+    if (text == NULL) {
+        json_free(body);
+        send_error(fd, 400, "text is required");
+        return;
+    }
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        if (*p >= 0x80) {
+            json_free(body);
+            send_error(fd, 400, "text must be ASCII");
+            return;
+        }
+    }
+    pthread_mutex_lock(&s->mu);
+    hid_session *hid = device_hid(s, err, sizeof(err));
+    int rc = hid ? hid_session_text(hid, text, err, sizeof(err)) : -1;
+    pthread_mutex_unlock(&s->mu);
+    json_free(body);
+    if (rc != 0) {
+        send_error(fd, 503, err);
+        return;
+    }
+    send_response(fd, 204, "application/json", "", 0);
+}
+
+static void handle_screenshot(control_server *s, int fd) {
+    char err[512] = {0};
+    char *png = NULL;
+    size_t len = 0;
+    pthread_mutex_lock(&s->mu);
+    screenshot_session *shot = device_shot(s, err, sizeof(err));
+    int rc = shot ? screenshot_session_capture(shot, &png, &len, err, sizeof(err)) : -1;
+    pthread_mutex_unlock(&s->mu);
+    if (rc != 0) {
+        send_error(fd, 503, err);
+        return;
+    }
+    send_response(fd, 200, "image/png", png, len);
+    free(png);
+}
+
+static void handle_apps(control_server *s, int fd) {
+    (void)s;
+    char err[512] = {0};
+    app_entry *apps = NULL;
+    size_t count = 0;
+    if (apps_list(s->udid, &apps, &count, err, sizeof(err)) != 0) {
+        send_error(fd, 503, err);
+        return;
+    }
+    json_writer w;
+    jw_init(&w);
+    jw_array_open(&w);
+    for (size_t i = 0; i < count; i++) {
+        jw_element(&w);
+        jw_object_open(&w);
+        jw_element(&w);
+        jw_key(&w, "bundle_id");
+        jw_string(&w, apps[i].bundle_id ? apps[i].bundle_id : "");
+        jw_element(&w);
+        jw_key(&w, "name");
+        jw_string(&w, apps[i].name ? apps[i].name : "");
+        jw_element(&w);
+        jw_key(&w, "version");
+        jw_string(&w, apps[i].version ? apps[i].version : "");
+        jw_object_close(&w);
+    }
+    jw_array_close(&w);
+    apps_free(apps, count);
+    send_json(fd, 200, &w);
+    jw_free(&w);
+}
+
+static void handle_health(control_server *s, int fd) {
+    json_writer w;
+    jw_init(&w);
+    jw_object_open(&w);
+    jw_element(&w);
+    jw_key(&w, "status");
+    jw_string(&w, "ok");
+    jw_element(&w);
+    jw_key(&w, "uptime");
+    jw_int(&w, (long long)(time(NULL) - s->started));
+    jw_element(&w);
+    jw_key(&w, "version");
+    jw_string(&w, "0.1.0");
+    jw_object_close(&w);
+    send_json(fd, 200, &w);
+    jw_free(&w);
+}
+
+static void dispatch(control_server *s, int fd, const control_request *req) {
+    int is_get = strcmp(req->method, "GET") == 0;
+    int is_post = strcmp(req->method, "POST") == 0;
+
+    if (strcmp(req->path, "/health") == 0) {
+        if (is_get) {
+            handle_health(s, fd);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/screenshot") == 0) {
+        if (is_get) {
+            handle_screenshot(s, fd);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/apps") == 0) {
+        if (is_get) {
+            handle_apps(s, fd);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/button") == 0) {
+        if (is_post) {
+            handle_button(s, fd, req);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/touch") == 0) {
+        if (is_post) {
+            handle_touch(s, fd, req);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/key") == 0) {
+        if (is_post) {
+            handle_key(s, fd, req);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/text") == 0) {
+        if (is_post) {
+            handle_text(s, fd, req);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    send_error(fd, 404, "not found");
+}
+
+static int read_request(int fd, char **out, size_t *out_len) {
+    size_t cap = 16384;
+    char *buf = malloc(cap);
+    if (buf == NULL) {
+        return -1;
+    }
+    size_t used = 0;
+    size_t header_end = 0;
+    while (header_end == 0) {
+        if (used + 1 > cap) {
+            if (cap >= MAX_HEADER) {
+                free(buf);
+                return -2;
+            }
+            cap *= 2;
+            char *grown = realloc(buf, cap);
+            if (grown == NULL) {
+                free(buf);
+                return -1;
+            }
+            buf = grown;
+        }
+        ssize_t n = read(fd, buf + used, cap - used);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            free(buf);
+            return -1;
+        }
+        used += (size_t)n;
+        header_end = find_header_end(buf, used);
+    }
+
+    control_request tmp;
+    char err[128] = {0};
+    if (control_parse_request(buf, used, &tmp, err, sizeof(err)) != 0) {
+        free(buf);
+        return -3;
+    }
+    size_t content_length = tmp.content_length;
+    if (content_length > MAX_BODY) {
+        free(buf);
+        return -2;
+    }
+    size_t total = header_end + content_length;
+    if (total > cap) {
+        char *grown = realloc(buf, total);
+        if (grown == NULL) {
+            free(buf);
+            return -1;
+        }
+        buf = grown;
+        cap = total;
+    }
+    while (used < total) {
+        ssize_t n = read(fd, buf + used, cap - used);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            free(buf);
+            return -1;
+        }
+        used += (size_t)n;
+    }
+    *out = buf;
+    *out_len = used;
+    return 0;
+}
+
+static void *client_thread(void *arg) {
+    client_arg *a = arg;
+    control_server *s = a->server;
+    int fd = a->fd;
+    free(a);
+
+    struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    char *buf = NULL;
+    size_t len = 0;
+    int rc = read_request(fd, &buf, &len);
+    if (rc == -2) {
+        send_error(fd, 413, "request too large");
+    } else if (rc == -3) {
+        send_error(fd, 400, "bad request");
+    } else if (rc == 0) {
+        control_request req;
+        char err[256] = {0};
+        if (control_parse_request(buf, len, &req, err, sizeof(err)) != 0) {
+            send_error(fd, 400, err);
+        } else {
+            dispatch(s, fd, &req);
+        }
+    }
+    free(buf);
+    close(fd);
+
+    pthread_mutex_lock(&s->mu);
+    s->refs--;
+    pthread_cond_signal(&s->done);
+    pthread_mutex_unlock(&s->mu);
+    return NULL;
+}
+
+static void *accept_thread(void *arg) {
+    control_server *s = arg;
+    while (1) {
+        struct pollfd p = {.fd = s->listen_fd, .events = POLLIN};
+        int ready = poll(&p, 1, 200);
+        if (ready < 0 && errno != EINTR) {
+            break;
+        }
+        pthread_mutex_lock(&s->mu);
+        int stopping = s->stopping;
+        pthread_mutex_unlock(&s->mu);
+        if (stopping) {
+            break;
+        }
+        if (ready <= 0) {
+            continue;
+        }
+        int fd = accept(s->listen_fd, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+        pthread_mutex_lock(&s->mu);
+        if (s->stopping) {
+            pthread_mutex_unlock(&s->mu);
+            close(fd);
+            break;
+        }
+        s->refs++;
+        pthread_mutex_unlock(&s->mu);
+
+        client_arg *a = malloc(sizeof(*a));
+        if (a == NULL) {
+            close(fd);
+            pthread_mutex_lock(&s->mu);
+            s->refs--;
+            pthread_cond_signal(&s->done);
+            pthread_mutex_unlock(&s->mu);
+            continue;
+        }
+        a->server = s;
+        a->fd = fd;
+        pthread_t t;
+        if (pthread_create(&t, NULL, client_thread, a) != 0) {
+            close(fd);
+            free(a);
+            pthread_mutex_lock(&s->mu);
+            s->refs--;
+            pthread_cond_signal(&s->done);
+            pthread_mutex_unlock(&s->mu);
+            continue;
+        }
+        pthread_detach(t);
+    }
+    return NULL;
+}
+
+static int parse_addr(const char *addr, char *host, size_t hostlen, char *port, size_t portlen) {
+    const char *colon = strrchr(addr, ':');
+    if (colon == NULL) {
+        return -1;
+    }
+    size_t hlen = (size_t)(colon - addr);
+    if (hlen >= hostlen) {
+        return -1;
+    }
+    memcpy(host, addr, hlen);
+    host[hlen] = '\0';
+    if (strlen(colon + 1) >= portlen) {
+        return -1;
+    }
+    strcpy(port, colon + 1);
+    return 0;
+}
+
+control_server *control_start(const char *udid, const char *addr, char *err, size_t errlen) {
+    control_server *s = calloc(1, sizeof(*s));
+    if (s == NULL) {
+        snprintf(err, errlen, "out of memory");
+        return NULL;
+    }
+    snprintf(s->udid, sizeof(s->udid), "%s", udid);
+    s->listen_fd = -1;
+    s->refs = 0;
+    pthread_mutex_init(&s->mu, NULL);
+    pthread_cond_init(&s->done, NULL);
+    s->started = time(NULL);
+
+    char host[128], port[16];
+    if (parse_addr(addr, host, sizeof(host), port, sizeof(port)) != 0) {
+        snprintf(err, errlen, "bad address %s", addr);
+        goto fail;
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host[0] ? host : NULL, port, &hints, &res);
+    if (gai != 0) {
+        snprintf(err, errlen, "resolve %s: %s", addr, gai_strerror(gai));
+        goto fail;
+    }
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) {
+        snprintf(err, errlen, "socket: %s", strerror(errno));
+        freeaddrinfo(res);
+        goto fail;
+    }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (bind(fd, res->ai_addr, res->ai_addrlen) != 0 || listen(fd, 16) != 0) {
+        snprintf(err, errlen, "bind %s: %s", addr, strerror(errno));
+        close(fd);
+        freeaddrinfo(res);
+        goto fail;
+    }
+    freeaddrinfo(res);
+    s->listen_fd = fd;
+
+    struct sockaddr_in bound;
+    socklen_t bound_len = sizeof(bound);
+    if (getsockname(fd, (struct sockaddr *)&bound, &bound_len) == 0) {
+        s->port = ntohs(bound.sin_port);
+    }
+    if (pthread_create(&s->accept_thread, NULL, accept_thread, s) != 0) {
+        snprintf(err, errlen, "cannot start the accept thread");
+        close(fd);
+        s->listen_fd = -1;
+        goto fail;
+    }
+    return s;
+
+fail:
+    pthread_mutex_destroy(&s->mu);
+    pthread_cond_destroy(&s->done);
+    free(s);
+    return NULL;
+}
+
+int control_port(const control_server *s) { return s != NULL ? s->port : 0; }
+
+void control_stop(control_server *s) {
+    if (s == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&s->mu);
+    s->stopping = 1;
+    pthread_mutex_unlock(&s->mu);
+    if (s->listen_fd >= 0) {
+        shutdown(s->listen_fd, SHUT_RDWR);
+    }
+    pthread_join(s->accept_thread, NULL);
+    if (s->listen_fd >= 0) {
+        close(s->listen_fd);
+        s->listen_fd = -1;
+    }
+    pthread_mutex_lock(&s->mu);
+    while (s->refs > 0) {
+        pthread_cond_wait(&s->done, &s->mu);
+    }
+    if (s->hid != NULL) {
+        hid_session_close(s->hid);
+        s->hid = NULL;
+    }
+    if (s->shot != NULL) {
+        screenshot_session_close(s->shot);
+        s->shot = NULL;
+    }
+    pthread_mutex_unlock(&s->mu);
+    pthread_mutex_destroy(&s->mu);
+    pthread_cond_destroy(&s->done);
+    free(s);
+}

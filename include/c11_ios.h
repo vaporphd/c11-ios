@@ -235,6 +235,16 @@ int c11_ios_hid_key(c11_ios *ios, c11_ios_hid_session *session, const uint16_t *
 /* Types ASCII text using the US layout. */
 int c11_ios_hid_text(c11_ios *ios, c11_ios_hid_session *session, const char *text);
 
+/* Loopback HTTP Control API: HID, screenshots and the app catalog. The
+ * server runs on its own threads; device calls are serialized. addr is
+ * "host:port", port 0 picks a free one. */
+typedef struct c11_ios_control c11_ios_control;
+
+int c11_ios_control_start(c11_ios *ios, const char *udid, const char *addr,
+                          c11_ios_control **control);
+int c11_ios_control_port(c11_ios_control *control);
+void c11_ios_control_stop(c11_ios_control *control);
+
 /* Library version, e.g. "0.1.0". */
 
 const char *c11_ios_version(void);

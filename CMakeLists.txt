@@ -30,6 +30,8 @@ add_library(c11_ios STATIC
     src/service_stream.c
     src/screenshot.c
     src/hid.c
+    src/json.c
+    src/control.c
 )
 target_include_directories(c11_ios
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -111,6 +113,16 @@ target_include_directories(c11-ios-hid-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(c11-ios-hid-test PRIVATE c11_ios)
 add_test(NAME hid COMMAND c11-ios-hid-test)
 
+add_executable(c11-ios-json-test tests/json_test.c)
+target_include_directories(c11-ios-json-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-json-test PRIVATE c11_ios)
+add_test(NAME json COMMAND c11-ios-json-test)
+
+add_executable(c11-ios-control-test tests/control_test.c)
+target_include_directories(c11-ios-control-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-control-test PRIVATE c11_ios)
+add_test(NAME control COMMAND c11-ios-control-test)
+
 add_executable(c11-ios-ax tools/ax.c)
 target_include_directories(c11-ios-ax PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(c11-ios-ax PRIVATE c11_ios)
@@ -130,6 +142,9 @@ target_link_libraries(c11-ios-screenshot PRIVATE c11_ios)
 add_executable(c11-ios-rotate tools/rotate.c)
 target_include_directories(c11-ios-rotate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(c11-ios-rotate PRIVATE c11_ios)
+
+add_executable(c11-ios-control tools/control.c)
+target_link_libraries(c11-ios-control PRIVATE c11_ios)
 
 add_executable(c11-ios-hid tools/hid.c)
 target_include_directories(c11-ios-hid PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
