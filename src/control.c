@@ -22,8 +22,12 @@
 #include <unistd.h>
 
 #include "apps.h"
+#include "axp.h"
+#include "crash.h"
 #include "hid.h"
+#include "process.h"
 #include "screenshot.h"
+#include "syslog.h"
 
 #define MAX_HEADER 65536
 #define MAX_BODY (1024 * 1024)
@@ -40,6 +44,8 @@ struct control_server {
     time_t started;
     hid_session *hid;
     screenshot_session *shot;
+    axp_session *axp;
+    process_session *proc;
 };
 
 typedef struct {
@@ -505,6 +511,413 @@ static void handle_health(control_server *s, int fd) {
     jw_free(&w);
 }
 
+
+static axp_session *device_axp(control_server *s, char *err, size_t errlen) {
+    if (s->axp != NULL) {
+        return s->axp;
+    }
+    s->axp = axp_session_open(s->udid, err, errlen);
+    return s->axp;
+}
+
+static process_session *device_proc(control_server *s, char *err, size_t errlen) {
+    if (s->proc != NULL) {
+        return s->proc;
+    }
+    s->proc = process_session_open(s->udid, err, errlen);
+    return s->proc;
+}
+
+static int url_decode(const char *src, char *out, size_t outlen) {
+    size_t n = 0;
+    for (size_t i = 0; src[i] != '\0'; i++) {
+        char c = src[i];
+        if (c == '%' && isxdigit((unsigned char)src[i + 1]) && isxdigit((unsigned char)src[i + 2])) {
+            char hex[3] = {src[i + 1], src[i + 2], '\0'};
+            c = (char)strtoul(hex, NULL, 16);
+            i += 2;
+        } else if (c == '+') {
+            c = ' ';
+        }
+        if (n + 1 >= outlen) {
+            return -1;
+        }
+        out[n++] = c;
+    }
+    out[n] = '\0';
+    return 0;
+}
+
+static int query_param(const control_request *req, const char *name, char *out, size_t outlen) {
+    if (req->query[0] == '\0') {
+        return -1;
+    }
+    const char *p = req->query;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t len = amp ? (size_t)(amp - p) : strlen(p);
+        const char *eq = memchr(p, '=', len);
+        if (eq != NULL) {
+            size_t key_len = (size_t)(eq - p);
+            if (key_len == strlen(name) && memcmp(p, name, key_len) == 0) {
+                char raw[512];
+                size_t value_len = len - key_len - 1;
+                if (value_len >= sizeof(raw)) {
+                    return -1;
+                }
+                memcpy(raw, eq + 1, value_len);
+                raw[value_len] = '\0';
+                return url_decode(raw, out, outlen);
+            }
+        }
+        if (amp == NULL) {
+            break;
+        }
+        p = amp + 1;
+    }
+    return -1;
+}
+
+static void emit_tree_node(json_writer *w, const axp_tree *tree, const int *first_child,
+                           const int *next_sibling, int index) {
+    const axp_element *e = &tree->items[index];
+    char handle[32];
+    snprintf(handle, sizeof(handle), "e%d", index + 1);
+
+    jw_object_open(w);
+    jw_element(w);
+    jw_key(w, "handle");
+    jw_string(w, handle);
+    jw_element(w);
+    jw_key(w, "role");
+    jw_string(w, e->role ? e->role : "");
+    if (e->identifier != NULL && e->identifier[0] != '\0') {
+        jw_element(w);
+        jw_key(w, "id");
+        jw_string(w, e->identifier);
+    }
+    if (e->label != NULL && e->label[0] != '\0') {
+        jw_element(w);
+        jw_key(w, "label");
+        jw_string(w, e->label);
+    }
+    if (e->value != NULL && e->value[0] != '\0') {
+        jw_element(w);
+        jw_key(w, "value");
+        jw_string(w, e->value);
+    }
+    jw_element(w);
+    jw_key(w, "frame");
+    jw_object_open(w);
+    jw_element(w);
+    jw_key(w, "x");
+    jw_double(w, e->has_frame ? e->x : 0);
+    jw_element(w);
+    jw_key(w, "y");
+    jw_double(w, e->has_frame ? e->y : 0);
+    jw_element(w);
+    jw_key(w, "width");
+    jw_double(w, e->has_frame ? e->w : 0);
+    jw_element(w);
+    jw_key(w, "height");
+    jw_double(w, e->has_frame ? e->h : 0);
+    jw_object_close(w);
+    jw_element(w);
+    jw_key(w, "enabled");
+    jw_bool(w, e->enabled != 0);
+    if (first_child[index] >= 0) {
+        jw_element(w);
+        jw_key(w, "children");
+        jw_array_open(w);
+        for (int child = first_child[index]; child >= 0; child = next_sibling[child]) {
+            jw_element(w);
+            emit_tree_node(w, tree, first_child, next_sibling, child);
+        }
+        jw_array_close(w);
+    }
+    jw_object_close(w);
+}
+
+static void handle_tree(control_server *s, int fd) {
+    char err[512] = {0};
+    axp_tree tree = {0};
+    pthread_mutex_lock(&s->mu);
+    axp_session *axp = device_axp(s, err, sizeof(err));
+    int rc = axp ? axp_session_walk(axp, 600, &tree, err, sizeof(err)) : -1;
+    pthread_mutex_unlock(&s->mu);
+    if (rc != 0 || tree.count == 0) {
+        axp_tree_free(&tree);
+        send_error(fd, 503, err[0] ? err : "AXP walk returned no elements");
+        return;
+    }
+
+    size_t n = tree.count;
+    int *first_child = malloc(n * sizeof(*first_child));
+    int *next_sibling = malloc(n * sizeof(*next_sibling));
+    int *last_child = malloc(n * sizeof(*last_child));
+    if (first_child == NULL || next_sibling == NULL || last_child == NULL) {
+        free(first_child);
+        free(next_sibling);
+        free(last_child);
+        axp_tree_free(&tree);
+        send_error(fd, 500, "out of memory");
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        first_child[i] = -1;
+        next_sibling[i] = -1;
+        last_child[i] = -1;
+    }
+    for (size_t i = 1; i < n; i++) {
+        int parent = tree.items[i].parent;
+        if (parent >= 0 && (size_t)parent < i) {
+            if (last_child[parent] < 0) {
+                first_child[parent] = (int)i;
+            } else {
+                next_sibling[last_child[parent]] = (int)i;
+            }
+            last_child[parent] = (int)i;
+        }
+    }
+
+    json_writer w;
+    jw_init(&w);
+    emit_tree_node(&w, &tree, first_child, next_sibling, 0);
+    free(first_child);
+    free(next_sibling);
+    free(last_child);
+    axp_tree_free(&tree);
+    if (!w.ok) {
+        jw_free(&w);
+        send_error(fd, 500, "out of memory");
+        return;
+    }
+    send_json(fd, 200, &w);
+    jw_free(&w);
+}
+
+static int server_stopping(control_server *s) {
+    pthread_mutex_lock(&s->mu);
+    int stopping = s->stopping;
+    pthread_mutex_unlock(&s->mu);
+    return stopping;
+}
+
+static void handle_syslog(control_server *s, int fd) {
+    char err[512] = {0};
+    syslog_session *session = syslog_open(s->udid, err, sizeof(err));
+    if (session == NULL) {
+        send_error(fd, 503, err);
+        return;
+    }
+    const char *header =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Connection: close\r\n"
+        "\r\n";
+    if (write_all(fd, header, strlen(header)) != 0) {
+        syslog_close(session);
+        return;
+    }
+    while (!server_stopping(s)) {
+        char *line = NULL;
+        int rc = syslog_next(session, &line, err, sizeof(err));
+        if (rc == 1) {
+            if (write_all(fd, line, strlen(line)) != 0 || write_all(fd, "\n", 1) != 0) {
+                free(line);
+                break;
+            }
+            free(line);
+        } else if (rc < 0) {
+            break;
+        }
+    }
+    syslog_close(session);
+}
+
+static void handle_crash_list(control_server *s, int fd) {
+    char err[512] = {0};
+    char **names = NULL;
+    size_t count = 0;
+    if (crash_list(s->udid, &names, &count, err, sizeof(err)) != 0) {
+        send_error(fd, 503, err);
+        return;
+    }
+    json_writer w;
+    jw_init(&w);
+    jw_object_open(&w);
+    jw_element(&w);
+    jw_key(&w, "count");
+    jw_int(&w, (long long)count);
+    jw_element(&w);
+    jw_key(&w, "reports");
+    jw_array_open(&w);
+    for (size_t i = 0; i < count; i++) {
+        jw_element(&w);
+        jw_string(&w, names[i]);
+    }
+    jw_array_close(&w);
+    jw_object_close(&w);
+    crash_free_names(names, count);
+    send_json(fd, 200, &w);
+    jw_free(&w);
+}
+
+static void handle_crash_report(control_server *s, int fd, const control_request *req) {
+    char name[256];
+    if (query_param(req, "name", name, sizeof(name)) != 0 || name[0] == '\0') {
+        send_error(fd, 400, "name is required");
+        return;
+    }
+    char err[512] = {0};
+    char *data = NULL;
+    size_t len = 0;
+    if (crash_read(s->udid, name, &data, &len, err, sizeof(err)) != 0) {
+        send_error(fd, 503, err);
+        return;
+    }
+    char disposition[300];
+    snprintf(disposition, sizeof(disposition), "attachment; filename=\"%s\"", name);
+    char header[512];
+    int n = snprintf(header, sizeof(header),
+                     "HTTP/1.1 200 OK\r\n"
+                     "Content-Type: application/octet-stream\r\n"
+                     "Content-Disposition: %s\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Cache-Control: no-store\r\n"
+                     "Connection: close\r\n"
+                     "\r\n",
+                     disposition, len);
+    if (n > 0 && write_all(fd, header, (size_t)n) == 0) {
+        (void)write_all(fd, data, len);
+    }
+    free(data);
+}
+
+static int process_running(control_server *s, const char *bundle, char *err, size_t errlen) {
+    const char *shortname = strrchr(bundle, '.');
+    shortname = shortname ? shortname + 1 : bundle;
+    char needle[256];
+    snprintf(needle, sizeof(needle), "/%s.app/", shortname);
+
+    pthread_mutex_lock(&s->mu);
+    process_session *proc = device_proc(s, err, errlen);
+    proc_entry *entries = NULL;
+    size_t count = 0;
+    int rc = proc ? process_session_list(proc, &entries, &count, err, errlen) : -1;
+    pthread_mutex_unlock(&s->mu);
+    if (rc != 0) {
+        return -1;
+    }
+    int running = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (entries[i].path != NULL && strstr(entries[i].path, needle) != NULL) {
+            running = 1;
+            break;
+        }
+    }
+    proc_entries_free(entries, count);
+    return running;
+}
+
+static int bundle_body(const control_request *req, json_value **out, char *bundle, size_t bundlelen,
+                       char *err, size_t errlen) {
+    json_value *body = control_json_body(req, err, errlen);
+    if (body == NULL) {
+        return -1;
+    }
+    const char *value = json_string(json_get(body, "bundle"));
+    if (value == NULL || value[0] == '\0' || strlen(value) >= bundlelen) {
+        json_free(body);
+        snprintf(err, errlen, "bundle is required");
+        return -1;
+    }
+    strcpy(bundle, value);
+    *out = body;
+    return 0;
+}
+
+static void handle_app_launch(control_server *s, int fd, const control_request *req) {
+    char err[512] = {0};
+    json_value *body = NULL;
+    char bundle[256];
+    if (bundle_body(req, &body, bundle, sizeof(bundle), err, sizeof(err)) != 0) {
+        send_error(fd, 400, err);
+        return;
+    }
+    int terminate_existing = json_bool(json_get(body, "terminate_existing"), 0);
+    pthread_mutex_lock(&s->mu);
+    process_session *proc = device_proc(s, err, sizeof(err));
+    int rc = proc ? process_session_launch(proc, bundle, terminate_existing, err, sizeof(err)) : -1;
+    pthread_mutex_unlock(&s->mu);
+    json_free(body);
+    if (rc != 0) {
+        send_error(fd, 503, err);
+        return;
+    }
+    send_response(fd, 204, "application/json", "", 0);
+}
+
+static void handle_app_terminate(control_server *s, int fd, const control_request *req) {
+    char err[512] = {0};
+    json_value *body = NULL;
+    char bundle[256];
+    if (bundle_body(req, &body, bundle, sizeof(bundle), err, sizeof(err)) != 0) {
+        send_error(fd, 400, err);
+        return;
+    }
+    pthread_mutex_lock(&s->mu);
+    process_session *proc = device_proc(s, err, sizeof(err));
+    int rc = proc ? process_session_terminate(proc, bundle, err, sizeof(err)) : -1;
+    pthread_mutex_unlock(&s->mu);
+    json_free(body);
+    if (rc != 0) {
+        send_error(fd, 503, err);
+        return;
+    }
+    send_response(fd, 204, "application/json", "", 0);
+}
+
+static void handle_app_uninstall(control_server *s, int fd, const control_request *req) {
+    char err[512] = {0};
+    json_value *body = NULL;
+    char bundle[256];
+    if (bundle_body(req, &body, bundle, sizeof(bundle), err, sizeof(err)) != 0) {
+        send_error(fd, 400, err);
+        return;
+    }
+    json_free(body);
+    if (apps_uninstall(s->udid, bundle, err, sizeof(err)) != 0) {
+        send_error(fd, 503, err);
+        return;
+    }
+    send_response(fd, 204, "application/json", "", 0);
+}
+
+static void handle_app_state(control_server *s, int fd, const control_request *req) {
+    char bundle[256];
+    if (query_param(req, "bundle", bundle, sizeof(bundle)) != 0 || bundle[0] == '\0') {
+        send_error(fd, 400, "bundle is required");
+        return;
+    }
+    char err[512] = {0};
+    int running = process_running(s, bundle, err, sizeof(err));
+    if (running < 0) {
+        send_error(fd, 503, err);
+        return;
+    }
+    json_writer w;
+    jw_init(&w);
+    jw_object_open(&w);
+    jw_element(&w);
+    jw_key(&w, "state");
+    jw_string(&w, running ? "running" : "not_running");
+    jw_object_close(&w);
+    send_json(fd, 200, &w);
+    jw_free(&w);
+}
+
 static void dispatch(control_server *s, int fd, const control_request *req) {
     int is_get = strcmp(req->method, "GET") == 0;
     int is_post = strcmp(req->method, "POST") == 0;
@@ -528,6 +941,70 @@ static void dispatch(control_server *s, int fd, const control_request *req) {
     if (strcmp(req->path, "/apps") == 0) {
         if (is_get) {
             handle_apps(s, fd);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/tree") == 0) {
+        if (is_get) {
+            handle_tree(s, fd);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/syslog") == 0) {
+        if (is_get) {
+            handle_syslog(s, fd);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/crash") == 0) {
+        if (is_get) {
+            handle_crash_list(s, fd);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/crash/report") == 0) {
+        if (is_get) {
+            handle_crash_report(s, fd, req);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/apps/state") == 0) {
+        if (is_get) {
+            handle_app_state(s, fd, req);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/apps/launch") == 0) {
+        if (is_post) {
+            handle_app_launch(s, fd, req);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/apps/terminate") == 0) {
+        if (is_post) {
+            handle_app_terminate(s, fd, req);
+        } else {
+            send_error(fd, 405, "method not allowed");
+        }
+        return;
+    }
+    if (strcmp(req->path, "/apps/uninstall") == 0) {
+        if (is_post) {
+            handle_app_uninstall(s, fd, req);
         } else {
             send_error(fd, 405, "method not allowed");
         }
@@ -849,6 +1326,14 @@ void control_stop(control_server *s) {
     if (s->shot != NULL) {
         screenshot_session_close(s->shot);
         s->shot = NULL;
+    }
+    if (s->axp != NULL) {
+        axp_session_close(s->axp);
+        s->axp = NULL;
+    }
+    if (s->proc != NULL) {
+        process_session_close(s->proc);
+        s->proc = NULL;
     }
     pthread_mutex_unlock(&s->mu);
     pthread_mutex_destroy(&s->mu);
