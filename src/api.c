@@ -15,6 +15,7 @@
 #include "process.h"
 #include "crash.h"
 #include "service.h"
+#include "service_stream.h"
 #include "syslog.h"
 #include "internal.h"
 
@@ -587,6 +588,52 @@ int c11_ios_rsd_fd(c11_ios *ios, c11_ios_rsd_conn *conn) {
 }
 
 void c11_ios_rsd_close(c11_ios_rsd_conn *conn) { rsd_service_close((rsd_service_conn *)conn); }
+
+int c11_ios_service_stream_open(c11_ios *ios, const char *udid, const char *service,
+                                c11_ios_service_stream **stream) {
+    if (ios == NULL || udid == NULL || service == NULL || stream == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    *stream = NULL;
+    char err[512] = {0};
+    service_stream *opened = service_stream_open(udid, service, err, sizeof(err));
+    if (opened == NULL) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    *stream = (c11_ios_service_stream *)opened;
+    return C11_IOS_OK;
+}
+
+int c11_ios_service_stream_read(c11_ios *ios, c11_ios_service_stream *stream, void *buf,
+                                size_t len) {
+    if (ios == NULL || stream == NULL || buf == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    if (service_stream_read((service_stream *)stream, buf, len, err, sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return C11_IOS_OK;
+}
+
+int c11_ios_service_stream_write(c11_ios *ios, c11_ios_service_stream *stream, const void *buf,
+                                 size_t len) {
+    if (ios == NULL || stream == NULL || (buf == NULL && len > 0)) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    if (service_stream_write((service_stream *)stream, buf, len, err, sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return C11_IOS_OK;
+}
+
+void c11_ios_service_stream_close(c11_ios_service_stream *stream) {
+    service_stream_close((service_stream *)stream);
+}
 
 int c11_ios_query_device(c11_ios *ios, const char *udid, const char *key,
                          c11_ios_value_cb cb, void *ctx) {

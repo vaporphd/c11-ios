@@ -171,6 +171,19 @@ int c11_ios_rsd_open(c11_ios *ios, const char *udid, const char *service,
 int c11_ios_rsd_fd(c11_ios *ios, c11_ios_rsd_conn *conn);
 void c11_ios_rsd_close(c11_ios_rsd_conn *conn);
 
+/* A byte stream to a lockdown StartService, with TLS handled internally.
+ * Used for protocols such as CoreDeviceProxy's packet tunnel. */
+typedef struct c11_ios_service_stream c11_ios_service_stream;
+
+int c11_ios_service_stream_open(c11_ios *ios, const char *udid, const char *service,
+                                c11_ios_service_stream **stream);
+/* Reads exactly len bytes; returns C11_IOS_OK or an error code. */
+int c11_ios_service_stream_read(c11_ios *ios, c11_ios_service_stream *stream, void *buf,
+                                size_t len);
+int c11_ios_service_stream_write(c11_ios *ios, c11_ios_service_stream *stream, const void *buf,
+                                 size_t len);
+void c11_ios_service_stream_close(c11_ios_service_stream *stream);
+
 /* Library version, e.g. "0.1.0". */
 
 const char *c11_ios_version(void);

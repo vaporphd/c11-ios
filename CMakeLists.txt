@@ -27,6 +27,7 @@ add_library(c11_ios STATIC
     src/syslog.c
     src/crash.c
     src/service.c
+    src/service_stream.c
 )
 target_include_directories(c11_ios
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
