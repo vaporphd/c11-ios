@@ -13,6 +13,7 @@
 #include "ax.h"
 #include "axp.h"
 #include "process.h"
+#include "crash.h"
 #include "syslog.h"
 #include "internal.h"
 
@@ -533,6 +534,35 @@ void c11_ios_syslog_free(char *line) { free(line); }
 void c11_ios_syslog_close(c11_ios_syslog_session *session) {
     syslog_close((syslog_session *)session);
 }
+
+int c11_ios_crash_list(c11_ios *ios, const char *udid, char ***names, size_t *count) {
+    if (ios == NULL || udid == NULL || names == NULL || count == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    if (crash_list(udid, names, count, err, sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return C11_IOS_OK;
+}
+
+int c11_ios_crash_read(c11_ios *ios, const char *udid, const char *name, char **data,
+                       size_t *len) {
+    if (ios == NULL || udid == NULL || name == NULL || data == NULL || len == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    if (crash_read(udid, name, data, len, err, sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return C11_IOS_OK;
+}
+
+void c11_ios_crash_free_names(char **names, size_t count) { crash_free_names(names, count); }
+
+void c11_ios_crash_free_data(char *data) { free(data); }
 
 int c11_ios_query_device(c11_ios *ios, const char *udid, const char *key,
                          c11_ios_value_cb cb, void *ctx) {

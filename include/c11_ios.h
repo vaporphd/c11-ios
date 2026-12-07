@@ -155,6 +155,12 @@ int c11_ios_syslog_next(c11_ios *ios, c11_ios_syslog_session *session, char **li
 void c11_ios_syslog_free(char *line);
 void c11_ios_syslog_close(c11_ios_syslog_session *session);
 
+/* Crash reports. List names, then read one by name. */
+int c11_ios_crash_list(c11_ios *ios, const char *udid, char ***names, size_t *count);
+int c11_ios_crash_read(c11_ios *ios, const char *udid, const char *name, char **data, size_t *len);
+void c11_ios_crash_free_names(char **names, size_t count);
+void c11_ios_crash_free_data(char *data);
+
 /* Library version, e.g. "0.1.0". */
 
 const char *c11_ios_version(void);

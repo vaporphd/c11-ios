@@ -16,6 +16,7 @@
 #define AFC_SERVICE "com.apple.afc"
 #define AFC_OP_STATUS 0x1
 #define AFC_OP_DATA 0x2
+#define AFC_OP_READ_DIR 0x3
 #define AFC_OP_GET_FILE_INFO 0xa
 #define AFC_OP_FILE_OPEN 0xd
 #define AFC_OP_FILE_READ 0xf
@@ -361,18 +362,46 @@ done:
     return rc;
 }
 
-int afc_get(const char *udid, const char *remote_path, char **out, size_t *out_len, char *err,
-            size_t errlen) {
+struct afc_session {
+    afc_conn conn;
+};
+
+afc_session *afc_session_open(const char *udid, const char *service, char *err, size_t errlen) {
+    afc_session *session = calloc(1, sizeof(*session));
+    if (session == NULL) {
+        snprintf(err, errlen, "out of memory");
+        return NULL;
+    }
+    if (service_open(udid, service, &session->conn.session, &session->conn.fd, err, errlen) != 0) {
+        free(session);
+        return NULL;
+    }
+    return session;
+}
+
+void afc_session_close(afc_session *session) {
+    if (session == NULL) {
+        return;
+    }
+    if (session->conn.session != NULL) {
+        lockdown_tls_end(session->conn.session);
+    }
+    close(session->conn.fd);
+    free(session);
+}
+
+int afc_session_read(afc_session *session, const char *remote_path, char **out, size_t *out_len,
+                     char *err, size_t errlen) {
     *out = NULL;
     *out_len = 0;
-    afc_conn c = {0};
-    if (service_open(udid, AFC_SERVICE, &c.session, &c.fd, err, errlen) != 0) {
+    if (session == NULL) {
+        snprintf(err, errlen, "afc: no session");
         return -1;
     }
-    int rc = -1;
+    afc_conn *c = &session->conn;
     uint64_t handle = 0;
-    if (afc_open(&c, remote_path, AFC_MODE_RDONLY, &handle, err, errlen) != 0) {
-        goto done;
+    if (afc_open(c, remote_path, AFC_MODE_RDONLY, &handle, err, errlen) != 0) {
+        return -1;
     }
     size_t total = 0;
     char *acc = NULL;
@@ -380,25 +409,25 @@ int afc_get(const char *udid, const char *remote_path, char **out, size_t *out_l
         uint8_t payload[16];
         put_le64(payload, handle);
         put_le64(payload + 8, 1 << 20);
-        if (conn_send(&c, AFC_OP_FILE_READ, payload, sizeof(payload), err, errlen) != 0) {
+        if (conn_send(c, AFC_OP_FILE_READ, payload, sizeof(payload), err, errlen) != 0) {
             free(acc);
-            afc_close(&c, handle);
-            goto done;
+            afc_close(c, handle);
+            return -1;
         }
         uint64_t len = 0;
         char *reply = NULL;
-        if (recv_data(&c, &reply, &len, err, errlen) != 0) {
+        if (recv_data(c, &reply, &len, err, errlen) != 0) {
             free(acc);
-            afc_close(&c, handle);
-            goto done;
+            afc_close(c, handle);
+            return -1;
         }
         char *grown = realloc(acc, total + (size_t)len);
         if (grown == NULL) {
             free(reply);
             free(acc);
-            afc_close(&c, handle);
+            afc_close(c, handle);
             snprintf(err, errlen, "afc: out of memory");
-            goto done;
+            return -1;
         }
         acc = grown;
         if (len > 0) {
@@ -411,14 +440,146 @@ int afc_get(const char *udid, const char *remote_path, char **out, size_t *out_l
             break;
         }
     }
-    afc_close(&c, handle);
+    afc_close(c, handle);
     *out = acc;
     *out_len = total;
-    rc = 0;
-done:
-    if (c.session != NULL) {
-        lockdown_tls_end(c.session);
+    return 0;
+}
+
+int afc_session_is_dir(afc_session *session, const char *remote_path, int *is_dir, char *err,
+                       size_t errlen) {
+    *is_dir = 0;
+    if (session == NULL) {
+        snprintf(err, errlen, "afc: no session");
+        return -1;
     }
-    close(c.fd);
+    size_t path_len = strlen(remote_path) + 1;
+    char *pathz = calloc(1, path_len);
+    if (pathz == NULL) {
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    memcpy(pathz, remote_path, path_len - 1);
+    int rc = conn_send(&session->conn, AFC_OP_GET_FILE_INFO, pathz, path_len, err, errlen);
+    free(pathz);
+    if (rc != 0) {
+        return -1;
+    }
+    uint64_t len = 0;
+    char *payload = NULL;
+    if (recv_data(&session->conn, &payload, &len, err, errlen) != 0) {
+        return -1;
+    }
+    if (getenv("C11_AFC_DEBUG")) {
+        fprintf(stderr, "afc: info %s len=%llu: ", remote_path, (unsigned long long)len);
+        for (size_t i = 0; i < len && i < 200; i++) {
+            unsigned char ch = (unsigned char)payload[i];
+            fprintf(stderr, ch >= 32 && ch < 127 ? "%c" : ".", ch);
+        }
+        fprintf(stderr, "\n");
+    }
+    /* Key/value stream of C strings. Current iOS reports st_ifmt
+     * (S_IFREG/S_IFDIR); older builds may carry an octal st_mode. */
+    int found = 0;
+    for (size_t i = 0; i + 9 <= len; i++) {
+        if (memcmp(payload + i, "st_ifmt", 7) == 0 && payload[i + 7] == 0) {
+            const char *value = payload + i + 8;
+            if (value < payload + len) {
+                *is_dir = strcmp(value, "S_IFDIR") == 0;
+                found = 1;
+            }
+            break;
+        }
+        if (memcmp(payload + i, "st_mode", 7) == 0 && payload[i + 7] == 0) {
+            const char *value = payload + i + 8;
+            if (value < payload + len) {
+                unsigned long mode = strtoul(value, NULL, 8);
+                *is_dir = (mode & 0170000) == 0040000;
+                found = 1;
+            }
+            break;
+        }
+    }
+    free(payload);
+    if (!found) {
+        snprintf(err, errlen, "afc: st_mode not found");
+        return -1;
+    }
+    return 0;
+}
+
+int afc_session_list(afc_session *session, const char *remote_path, char ***names, size_t *count,
+                     char *err, size_t errlen) {
+    *names = NULL;
+    *count = 0;
+    if (session == NULL) {
+        snprintf(err, errlen, "afc: no session");
+        return -1;
+    }
+    size_t path_len = strlen(remote_path) + 1;
+    char *pathz = calloc(1, path_len);
+    if (pathz == NULL) {
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    memcpy(pathz, remote_path, path_len - 1);
+    int rc = conn_send(&session->conn, AFC_OP_READ_DIR, pathz, path_len, err, errlen);
+    free(pathz);
+    if (rc != 0) {
+        return -1;
+    }
+    uint64_t len = 0;
+    char *payload = NULL;
+    if (recv_data(&session->conn, &payload, &len, err, errlen) != 0) {
+        return -1;
+    }
+    char **list = calloc(len / 2 + 1, sizeof(*list));
+    if (list == NULL) {
+        free(payload);
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    size_t used = 0;
+    for (size_t off = 0; off < len;) {
+        const char *name = payload + off;
+        size_t n = strnlen(name, len - off);
+        if (n == 0) {
+            off++;
+            continue;
+        }
+        if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0 && strchr(name, '/') == NULL &&
+            strstr(name, "..") == NULL) {
+            char *copy = strdup(name);
+            if (copy == NULL) {
+                break;
+            }
+            list[used++] = copy;
+        }
+        off += n + 1;
+    }
+    free(payload);
+    *names = list;
+    *count = used;
+    return 0;
+}
+
+void afc_session_free_names(char **names, size_t count) {
+    if (names == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        free(names[i]);
+    }
+    free(names);
+}
+
+int afc_get(const char *udid, const char *remote_path, char **out, size_t *out_len, char *err,
+            size_t errlen) {
+    afc_session *session = afc_session_open(udid, AFC_SERVICE, err, errlen);
+    if (session == NULL) {
+        return -1;
+    }
+    int rc = afc_session_read(session, remote_path, out, out_len, err, errlen);
+    afc_session_close(session);
     return rc;
 }
