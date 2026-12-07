@@ -379,6 +379,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 @property(nonatomic, assign) BOOL stopped;
 @property(nonatomic, assign) BOOL pattern;
 @property(nonatomic, assign) uint64_t frameCount;
+@property(nonatomic, assign) int64_t auTimestampNs;
 @property(nonatomic, strong) dispatch_source_t timer;
 @property(nonatomic, strong) dispatch_source_t statsTimer;
 @property(nonatomic, assign) c11_publisher_keyframe_fn onKeyframe;
@@ -948,7 +949,6 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 }
 
 - (void)writeAnnexB:(const uint8_t *)data length:(size_t)len durationMs:(int)duration {
-    (void)duration;
     if (data == NULL || len == 0) {
         return;
     }
@@ -957,8 +957,12 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         fprintf(stderr, "publisher: wrote %llu AUs (last %zu bytes)\n",
                 (unsigned long long)_frameCount, len);
     }
-    int64_t ts = (int64_t)(_frameCount++ * 33 * NSEC_PER_MSEC);
-    [_decoder decodeAnnexB:data length:len timestampNs:ts];
+    /* Use the AU's real duration, not a fixed 33 ms: the device sends fewer
+     * frames on a static screen, and a fixed step made the media timeline run
+     * slower than wall time. */
+    int step = duration > 0 ? duration : 33;
+    _auTimestampNs += (int64_t)step * NSEC_PER_MSEC;
+    [_decoder decodeAnnexB:data length:len timestampNs:_auTimestampNs];
 }
 
 - (void)stop {
