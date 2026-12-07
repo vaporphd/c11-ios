@@ -29,6 +29,7 @@ add_library(c11_ios STATIC
     src/service.c
     src/service_stream.c
     src/screenshot.c
+    src/hid.c
 )
 target_include_directories(c11_ios
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -105,6 +106,11 @@ target_include_directories(c11-ios-axp-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(c11-ios-axp-test PRIVATE c11_ios)
 add_test(NAME axp COMMAND c11-ios-axp-test)
 
+add_executable(c11-ios-hid-test tests/hid_test.c)
+target_include_directories(c11-ios-hid-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-hid-test PRIVATE c11_ios)
+add_test(NAME hid COMMAND c11-ios-hid-test)
+
 add_executable(c11-ios-ax tools/ax.c)
 target_include_directories(c11-ios-ax PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(c11-ios-ax PRIVATE c11_ios)
@@ -124,6 +130,10 @@ target_link_libraries(c11-ios-screenshot PRIVATE c11_ios)
 add_executable(c11-ios-rotate tools/rotate.c)
 target_include_directories(c11-ios-rotate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(c11-ios-rotate PRIVATE c11_ios)
+
+add_executable(c11-ios-hid tools/hid.c)
+target_include_directories(c11-ios-hid PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(c11-ios-hid PRIVATE c11_ios)
 
 add_executable(c11-ios-apps tools/apps.c)
 target_include_directories(c11-ios-apps PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

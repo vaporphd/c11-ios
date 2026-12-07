@@ -15,7 +15,7 @@ behaviour are the reference; the code here is written from scratch.
 | M1-diff | compare list/services with go-ios | list done |
 | M3 | CoreDevice services, instruments, AX | screen capture, process list, launch/terminate work; DTX live; `c11-ios-ax` walks the accessibility tree; `c11-ios-axp` reads AXP frames |
 | M4 | installationproxy, install/uninstall | list, uninstall, AFC read/write (87 KB IPA round trip) and Install all work live |
-| M5 | device process: HID, RTP, HTTP Control API | not started |
+| M5 | device process: HID, RTP, HTTP Control API | HID session over RSD (touchscreen, keyboard, Indigo buttons) done live; HTTP Control API next |
 | M6 | WebRTC publisher (libwebrtc) | not started |
 
 ## Build

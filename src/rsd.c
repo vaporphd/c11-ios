@@ -233,6 +233,14 @@ int rsd_connection_open(int fd, const uint8_t uuid[16], char *err, size_t errlen
     return rc;
 }
 
+int rsd_send(int fd, const uint8_t *frame, size_t frame_len, char *err, size_t errlen) {
+    if (h2_write_frame(fd, H2_TYPE_DATA, 0, RSD_ROOT_STREAM, frame, (uint32_t)frame_len) != 0) {
+        snprintf(err, errlen, "rsd: send frame: %s", strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
 int rsd_request(int fd, const uint8_t *frame, size_t frame_len, xpc_message *reply, char *err,
                 size_t errlen) {
     /* Service replies can take a while (a screenshot is a full PNG). */

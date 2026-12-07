@@ -41,6 +41,9 @@ int rsd_handshake_from_fd_uuid(int fd, const uint8_t uuid[16], rsd_handshake *ou
 /* rsd_connection_open performs the HTTP/2 init used by RSD and its services. */
 int rsd_connection_open(int fd, const uint8_t uuid[16], char *err, size_t errlen);
 
+/* rsd_send writes one complete RemoteXPC wrapper without waiting for a reply. */
+int rsd_send(int fd, const uint8_t *frame, size_t frame_len, char *err, size_t errlen);
+
 /* rsd_request sends one complete RemoteXPC wrapper frame and returns the first
  * non-empty dictionary reply. The caller frees reply with xpc_free_message. */
 int rsd_request(int fd, const uint8_t *frame, size_t frame_len, xpc_message *reply, char *err,

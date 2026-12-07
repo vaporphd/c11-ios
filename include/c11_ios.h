@@ -210,6 +210,31 @@ int c11_ios_apps_uninstall(c11_ios *ios, const char *udid, const char *bundle_id
 int c11_ios_apps_install(c11_ios *ios, const char *udid, const char *remote_path);
 void c11_ios_apps_free(c11_ios_app *apps, size_t count);
 
+/* HID over the RSD tunnel: dtuhidd universal touchscreen/keyboard and Indigo
+ * buttons. The touchscreen surface authenticates only while a CoreDevice media
+ * stream is running. Coordinates are 0..65535 across the panel. */
+typedef struct c11_ios_hid_session c11_ios_hid_session;
+
+enum {
+    C11_IOS_TOUCH_CONTACT = 0,
+    C11_IOS_TOUCH_RELEASE = 1,
+    C11_IOS_TOUCH_TAP = 2,
+};
+
+int c11_ios_hid_session_open(c11_ios *ios, const char *udid, c11_ios_hid_session **session);
+void c11_ios_hid_session_close(c11_ios_hid_session *session);
+int c11_ios_hid_touch(c11_ios *ios, c11_ios_hid_session *session, int type, uint16_t x,
+                      uint16_t y);
+/* name: home, lock, volume-up, volume-down, mute, siri.
+ * state: press, down, up, canceled. */
+int c11_ios_hid_button(c11_ios *ios, c11_ios_hid_session *session, const char *name,
+                      const char *state);
+/* Full set of pressed HID usages; an empty set releases every key. */
+int c11_ios_hid_key(c11_ios *ios, c11_ios_hid_session *session, const uint16_t *usages,
+                    size_t count);
+/* Types ASCII text using the US layout. */
+int c11_ios_hid_text(c11_ios *ios, c11_ios_hid_session *session, const char *text);
+
 /* Library version, e.g. "0.1.0". */
 
 const char *c11_ios_version(void);

@@ -15,6 +15,7 @@
 #include "process.h"
 #include "apps.h"
 #include "crash.h"
+#include "hid.h"
 #include "service.h"
 #include "screenshot.h"
 #include "service_stream.h"
@@ -683,6 +684,76 @@ void c11_ios_screenshot_free(char *png) { free(png); }
 
 void c11_ios_screenshot_session_close(c11_ios_screenshot_session *session) {
     screenshot_session_close((screenshot_session *)session);
+}
+
+int c11_ios_hid_session_open(c11_ios *ios, const char *udid, c11_ios_hid_session **session) {
+    if (ios == NULL || udid == NULL || session == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    *session = NULL;
+    char err[512] = {0};
+    hid_session *opened = hid_session_open(udid, err, sizeof(err));
+    if (opened == NULL) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    *session = (c11_ios_hid_session *)opened;
+    return C11_IOS_OK;
+}
+
+void c11_ios_hid_session_close(c11_ios_hid_session *session) {
+    hid_session_close((hid_session *)session);
+}
+
+int c11_ios_hid_touch(c11_ios *ios, c11_ios_hid_session *session, int type, uint16_t x,
+                      uint16_t y) {
+    if (ios == NULL || session == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    if (hid_session_touch((hid_session *)session, type, x, y, err, sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return C11_IOS_OK;
+}
+
+int c11_ios_hid_button(c11_ios *ios, c11_ios_hid_session *session, const char *name,
+                       const char *state) {
+    if (ios == NULL || session == NULL || name == NULL || state == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    if (hid_session_button((hid_session *)session, name, state, err, sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return C11_IOS_OK;
+}
+
+int c11_ios_hid_key(c11_ios *ios, c11_ios_hid_session *session, const uint16_t *usages,
+                    size_t count) {
+    if (ios == NULL || session == NULL || (usages == NULL && count > 0)) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    if (hid_session_key((hid_session *)session, usages, count, err, sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return C11_IOS_OK;
+}
+
+int c11_ios_hid_text(c11_ios *ios, c11_ios_hid_session *session, const char *text) {
+    if (ios == NULL || session == NULL || text == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    if (hid_session_text((hid_session *)session, text, err, sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return C11_IOS_OK;
 }
 
 int c11_ios_apps_list(c11_ios *ios, const char *udid, c11_ios_app **out, size_t *count) {
