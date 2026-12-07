@@ -63,6 +63,7 @@ typedef struct c11_publisher_stats {
     uint64_t written;  /* access units accepted */
     uint64_t decoded;  /* frames produced by the decoder */
     uint64_t pushed;   /* frames handed to libwebrtc */
+    uint64_t dropped;  /* access units dropped because the decoder fell behind */
     uint64_t keyframes;
     uint64_t bytes_sent;
     uint64_t packets_sent;

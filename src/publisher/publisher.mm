@@ -32,11 +32,13 @@ static char kViewerKey;
 @interface C11Decoder : NSObject
 @property(nonatomic, copy) void (^onFrame)(CVPixelBufferRef pixelBuffer, int64_t timestampNs);
 - (void)decodeAnnexB:(const uint8_t *)data length:(size_t)len timestampNs:(int64_t)ts;
+- (uint64_t)droppedFrames;
 - (void)close;
 @end
 
 @interface C11Decoder ()
 - (BOOL)rebuildFormat;
+- (void)decodeUnit:(NSData *)copy timestampNs:(int64_t)ts;
 @end
 
 static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFrameRefCon,
@@ -52,6 +54,8 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     size_t _spsLen;
     uint8_t *_pps;
     size_t _ppsLen;
+    int _pending;
+    uint64_t _dropped;
 }
 
 - (instancetype)init {
@@ -77,6 +81,34 @@ static int next_start_code(const uint8_t *data, size_t len, size_t from, size_t 
                 return 1;
             }
         }
+    }
+    return 0;
+}
+
+/* Maximum access units in flight to VideoToolbox. Above it the decoder is
+ * behind the device, and queueing more only grows latency: P-frames are
+ * dropped until the next IDR. */
+#define C11_DECODER_MAX_PENDING 90
+
+/* Reports whether the access unit carries an IDR slice. Keyframes are never
+ * dropped: they are what lets the stream recover after a drop burst. */
+static int annexb_has_idr(const uint8_t *data, size_t len) {
+    for (size_t i = 0; i + 3 < len; i++) {
+        if (data[i] != 0 || data[i + 1] != 0) {
+            continue;
+        }
+        size_t header;
+        if (data[i + 2] == 1) {
+            header = i + 3;
+        } else if (i + 4 <= len && data[i + 2] == 0 && data[i + 3] == 1) {
+            header = i + 4;
+        } else {
+            continue;
+        }
+        if (header < len && (data[header] & 0x1f) == 5) {
+            return 1;
+        }
+        i = header;
     }
     return 0;
 }
@@ -147,10 +179,29 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     if (data == NULL || len < 5) {
         return;
     }
+    /* Real time, not a file: when the decoder falls behind, skip P-frames so
+     * the backlog cannot grow without bound. The next IDR resumes the stream;
+     * that is also where PLI recovery lands. */
+    int pending = __atomic_add_fetch(&_pending, 1, __ATOMIC_RELAXED);
+    if (pending > C11_DECODER_MAX_PENDING && !annexb_has_idr(data, len)) {
+        __atomic_sub_fetch(&_pending, 1, __ATOMIC_RELAXED);
+        uint64_t dropped = __atomic_add_fetch(&_dropped, 1, __ATOMIC_RELAXED);
+        if (getenv("C11_PUBLISHER_DEBUG") && (dropped % 60) == 1) {
+            fprintf(stderr, "decoder: dropped=%llu pending=%d\n", (unsigned long long)dropped,
+                    pending);
+        }
+        return;
+    }
     NSData *copy = [NSData dataWithBytes:data length:len];
     dispatch_async(_queue, ^{
-        const uint8_t *bytes = (const uint8_t *)copy.bytes;
-        size_t total = copy.length;
+        [self decodeUnit:copy timestampNs:ts];
+        __atomic_sub_fetch(&self->_pending, 1, __ATOMIC_RELAXED);
+    });
+}
+
+- (void)decodeUnit:(NSData *)copy timestampNs:(int64_t)ts {
+    const uint8_t *bytes = (const uint8_t *)copy.bytes;
+    size_t total = copy.length;
 
         /* Collect NAL units and pick up SPS/PPS. */
         size_t pos = 0, start = 0, sc = 0;
@@ -266,7 +317,10 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         }
         (void)info;
         CFRelease(sample);
-    });
+}
+
+- (uint64_t)droppedFrames {
+    return __atomic_load_n(&_dropped, __ATOMIC_RELAXED);
 }
 
 - (void)close {
@@ -1060,6 +1114,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     out->written = __atomic_load_n(&_writtenCount, __ATOMIC_RELAXED);
     out->decoded = __atomic_load_n(&_decodedCount, __ATOMIC_RELAXED);
     out->pushed = __atomic_load_n(&_pushedCount, __ATOMIC_RELAXED);
+    out->dropped = [_decoder droppedFrames];
 
     pthread_mutex_lock(&_statsMu);
     NSArray<C11ViewerSnapshot *> *snaps =

@@ -118,6 +118,9 @@ static void metrics(json_writer *w, void *ctx) {
     jw_key(w, "pushed");
     jw_int(w, (long long)pub.pushed);
     jw_element(w);
+    jw_key(w, "dropped");
+    jw_int(w, (long long)pub.dropped);
+    jw_element(w);
     jw_key(w, "keyframes");
     jw_int(w, (long long)pub.keyframes);
     jw_element(w);
