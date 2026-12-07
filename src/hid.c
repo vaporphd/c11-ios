@@ -29,9 +29,7 @@
 #define KEYBOARD_SHIFT_USAGE 0xE1
 
 struct hid_session {
-    tunnel_session owned;
-    tunnel_session *tunnel;
-    int owns_tunnel;
+    tunnel_session tunnel;
     char udid[128];
     int uni_fd;
     int indigo_fd;
@@ -210,10 +208,10 @@ static int find_button(const char *name, named_button *out) {
 }
 
 static int connect_services(hid_session *s, char *err, size_t errlen) {
-    if (tunnel_service_connect(s->tunnel, UNIVERSAL_SERVICE, &s->uni_fd, err, errlen) != 0) {
+    if (tunnel_service_connect(&s->tunnel, UNIVERSAL_SERVICE, &s->uni_fd, err, errlen) != 0) {
         return -1;
     }
-    if (tunnel_service_connect(s->tunnel, INDIGO_SERVICE, &s->indigo_fd, err, errlen) != 0) {
+    if (tunnel_service_connect(&s->tunnel, INDIGO_SERVICE, &s->indigo_fd, err, errlen) != 0) {
         close(s->uni_fd);
         s->uni_fd = -1;
         return -1;
@@ -230,40 +228,15 @@ hid_session *hid_session_open(const char *udid, char *err, size_t errlen) {
     s->uni_fd = -1;
     s->indigo_fd = -1;
     s->msg_id = 1;
-    s->owns_tunnel = 1;
     snprintf(s->udid, sizeof(s->udid), "%s", udid);
     pthread_mutex_init(&s->mu, NULL);
-    if (tunnel_open(s->udid, &s->owned, err, errlen) != 0) {
+    if (tunnel_open(s->udid, &s->tunnel, err, errlen) != 0) {
         pthread_mutex_destroy(&s->mu);
         free(s);
         return NULL;
     }
-    s->tunnel = &s->owned;
     if (connect_services(s, err, errlen) != 0) {
-        tunnel_close(&s->owned);
-        pthread_mutex_destroy(&s->mu);
-        free(s);
-        return NULL;
-    }
-    return s;
-}
-
-hid_session *hid_session_open_on_tunnel(tunnel_session *tunnel, char *err, size_t errlen) {
-    if (tunnel == NULL) {
-        snprintf(err, errlen, "hid: no tunnel");
-        return NULL;
-    }
-    hid_session *s = calloc(1, sizeof(*s));
-    if (s == NULL) {
-        snprintf(err, errlen, "hid: out of memory");
-        return NULL;
-    }
-    s->uni_fd = -1;
-    s->indigo_fd = -1;
-    s->msg_id = 1;
-    s->tunnel = tunnel;
-    pthread_mutex_init(&s->mu, NULL);
-    if (connect_services(s, err, errlen) != 0) {
+        tunnel_close(&s->tunnel);
         pthread_mutex_destroy(&s->mu);
         free(s);
         return NULL;
@@ -281,9 +254,7 @@ void hid_session_close(hid_session *s) {
     if (s->indigo_fd >= 0) {
         close(s->indigo_fd);
     }
-    if (s->owns_tunnel) {
-        tunnel_close(&s->owned);
-    }
+    tunnel_close(&s->tunnel);
     pthread_mutex_destroy(&s->mu);
     free(s);
 }
@@ -439,11 +410,9 @@ static int reconnect_locked(hid_session *s, char *err, size_t errlen) {
     }
     s->uni_fd = -1;
     s->indigo_fd = -1;
-    if (s->owns_tunnel) {
-        tunnel_close(&s->owned);
-        if (tunnel_open(s->udid, &s->owned, err, errlen) != 0) {
-            return -1;
-        }
+    tunnel_close(&s->tunnel);
+    if (tunnel_open(s->udid, &s->tunnel, err, errlen) != 0) {
+        return -1;
     }
     return connect_services(s, err, errlen);
 }

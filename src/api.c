@@ -20,17 +20,12 @@
 #include "screenshot.h"
 #include "service_stream.h"
 #include "syslog.h"
-#include "tunnel.h"
 #include "internal.h"
 
 struct c11_ios {
     dispatch_queue_t queue;
     pthread_mutex_t mu;
     char error[512];
-};
-
-struct c11_ios_tunnel {
-    tunnel_session tunnel;
 };
 
 typedef struct {
@@ -590,23 +585,6 @@ int c11_ios_rsd_open(c11_ios *ios, const char *udid, const char *service,
     return C11_IOS_OK;
 }
 
-int c11_ios_rsd_open_on_tunnel(c11_ios *ios, c11_ios_tunnel *tunnel, const char *service,
-                               c11_ios_rsd_conn **conn) {
-    if (ios == NULL || tunnel == NULL || service == NULL || conn == NULL) {
-        return C11_IOS_ERR_INVALID;
-    }
-    *conn = NULL;
-    char err[512] = {0};
-    rsd_service_conn *opened = rsd_service_open_on_tunnel(&tunnel->tunnel, service, err,
-                                                          sizeof(err));
-    if (opened == NULL) {
-        set_error(ios, err);
-        return C11_IOS_ERR_IO;
-    }
-    *conn = (c11_ios_rsd_conn *)opened;
-    return C11_IOS_OK;
-}
-
 int c11_ios_rsd_fd(c11_ios *ios, c11_ios_rsd_conn *conn) {
     (void)ios;
     return rsd_service_fd((rsd_service_conn *)conn);
@@ -706,62 +684,6 @@ void c11_ios_screenshot_free(char *png) { free(png); }
 
 void c11_ios_screenshot_session_close(c11_ios_screenshot_session *session) {
     screenshot_session_close((screenshot_session *)session);
-}
-
-int c11_ios_tunnel_open(c11_ios *ios, const char *udid, c11_ios_tunnel **tunnel) {
-    if (ios == NULL || udid == NULL || tunnel == NULL) {
-        return C11_IOS_ERR_INVALID;
-    }
-    *tunnel = NULL;
-    c11_ios_tunnel *t = calloc(1, sizeof(*t));
-    if (t == NULL) {
-        set_error(ios, "out of memory");
-        return C11_IOS_ERR_IO;
-    }
-    char err[512] = {0};
-    if (tunnel_open(udid, &t->tunnel, err, sizeof(err)) != 0) {
-        set_error(ios, err);
-        free(t);
-        return C11_IOS_ERR_IO;
-    }
-    *tunnel = t;
-    return C11_IOS_OK;
-}
-
-int c11_ios_tunnel_service(c11_ios *ios, c11_ios_tunnel *tunnel, const char *service, int *fd) {
-    if (ios == NULL || tunnel == NULL || service == NULL || fd == NULL) {
-        return C11_IOS_ERR_INVALID;
-    }
-    char err[512] = {0};
-    if (tunnel_service_connect_raw(&tunnel->tunnel, service, fd, err, sizeof(err)) != 0) {
-        set_error(ios, err);
-        return C11_IOS_ERR_IO;
-    }
-    return C11_IOS_OK;
-}
-
-void c11_ios_tunnel_close(c11_ios_tunnel *tunnel) {
-    if (tunnel == NULL) {
-        return;
-    }
-    tunnel_close(&tunnel->tunnel);
-    free(tunnel);
-}
-
-int c11_ios_hid_session_open_on_tunnel(c11_ios *ios, c11_ios_tunnel *tunnel,
-                                       c11_ios_hid_session **session) {
-    if (ios == NULL || tunnel == NULL || session == NULL) {
-        return C11_IOS_ERR_INVALID;
-    }
-    *session = NULL;
-    char err[512] = {0};
-    hid_session *opened = hid_session_open_on_tunnel(&tunnel->tunnel, err, sizeof(err));
-    if (opened == NULL) {
-        set_error(ios, err);
-        return C11_IOS_ERR_IO;
-    }
-    *session = (c11_ios_hid_session *)opened;
-    return C11_IOS_OK;
 }
 
 int c11_ios_hid_session_open(c11_ios *ios, const char *udid, c11_ios_hid_session **session) {
