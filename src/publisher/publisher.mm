@@ -121,6 +121,16 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     (void)presentationTimeStamp;
     (void)presentationDuration;
     C11Decoder *decoder = (__bridge C11Decoder *)decompressionOutputRefCon;
+    if (getenv("C11_PUBLISHER_DEBUG")) {
+        static uint64_t bad;
+        if (status != noErr) {
+            bad++;
+            if ((bad % 30) == 1) {
+                fprintf(stderr, "decoder: output errors=%llu status=%d\n",
+                        (unsigned long long)bad, (int)status);
+            }
+        }
+    }
     if (status != noErr || imageBuffer == NULL || decoder == nil) {
         return;
     }
@@ -245,7 +255,10 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         VTDecodeInfoFlags info = 0;
         OSStatus dec = VTDecompressionSessionDecodeFrame(self->_session, sample, flags,
                                                          (void *)(uintptr_t)ts, &info);
-        (void)dec;
+        if (getenv("C11_PUBLISHER_DEBUG")) {
+            fprintf(stderr, "decoder: frame status=%d nals=%zu key=%d\n", (int)dec,
+                    (size_t)avcc.length, key);
+        }
         (void)info;
         CFRelease(sample);
     });
@@ -310,6 +323,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 - (NSArray<RTCVideoCodecInfo *> *)supportedCodecs {
     NSMutableArray<RTCVideoCodecInfo *> *out = [NSMutableArray array];
     for (RTCVideoCodecInfo *info in [RTCDefaultVideoEncoderFactory supportedCodecs]) {
+        [out addObject:info];
         if ([info.name isEqualToString:@"H264"]) {
             NSMutableDictionary *params = [info.parameters mutableCopy]
                                               ?: [NSMutableDictionary dictionary];
@@ -317,14 +331,24 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
             params[@"packetization-mode"] = @"1";
             params[@"level-asymmetry-allowed"] = @"1";
             [out addObject:[[RTCVideoCodecInfo alloc] initWithName:@"H264" parameters:params]];
-        } else {
-            [out addObject:info];
         }
     }
     return out;
 }
 
 - (id<RTCVideoEncoder>)createEncoder:(RTCVideoCodecInfo *)info {
+    if ([info.name isEqualToString:@"H264"]) {
+        /* The console offers level 3.1, but the screen needs 5.1. Always give
+         * the encoder 640033; the answer still matches the offered payload. */
+        NSMutableDictionary *params = [info.parameters mutableCopy]
+                                          ?: [NSMutableDictionary dictionary];
+        params[@"profile-level-id"] = @"640033";
+        params[@"packetization-mode"] = @"1";
+        params[@"level-asymmetry-allowed"] = @"1";
+        RTCVideoCodecInfo *forced = [[RTCVideoCodecInfo alloc] initWithName:@"H264"
+                                                                  parameters:params];
+        return [self.inner createEncoder:forced];
+    }
     return [self.inner createEncoder:info];
 }
 
@@ -348,11 +372,15 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 @property(nonatomic, strong) NSMutableDictionary<NSString *, RTCPeerConnection *> *peers;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<RTCIceCandidate *> *>
     *pendingIce;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *>
+    *pendingLocal;
+@property(nonatomic, strong) NSMutableSet<NSString *> *answered;
 @property(nonatomic, assign) BOOL connected;
 @property(nonatomic, assign) BOOL stopped;
 @property(nonatomic, assign) BOOL pattern;
 @property(nonatomic, assign) uint64_t frameCount;
 @property(nonatomic, strong) dispatch_source_t timer;
+@property(nonatomic, strong) dispatch_source_t statsTimer;
 @property(nonatomic, assign) c11_publisher_keyframe_fn onKeyframe;
 @property(nonatomic, assign) void *keyframeCtx;
 @end
@@ -368,12 +396,15 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
                  sdpMid:(NSString *)sdpMid
                   mline:(int)mline;
 - (void)flushPendingIce:(NSString *)viewer pc:(RTCPeerConnection *)pc;
+- (void)flushLocalIce:(NSString *)viewer;
+- (void)markAnswered:(NSString *)viewer;
 - (void)closePeer:(NSString *)viewer;
 - (void)closeAllPeers;
 - (void)sendJSON:(NSDictionary *)message;
 - (void)pushPixelBuffer:(CVPixelBufferRef)pixelBuffer timestampNs:(int64_t)ts;
 - (void)renderPattern;
 - (void)startPattern;
+- (void)startStats;
 - (void)stopPattern;
 - (void)writeAnnexB:(const uint8_t *)data length:(size_t)len durationMs:(int)duration;
 - (void)stop;
@@ -396,6 +427,8 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         _queue = dispatch_queue_create("c11.publisher", DISPATCH_QUEUE_SERIAL);
         _peers = [NSMutableDictionary dictionary];
         _pendingIce = [NSMutableDictionary dictionary];
+        _pendingLocal = [NSMutableDictionary dictionary];
+        _answered = [NSMutableSet set];
         _onKeyframe = onKeyframe;
         _keyframeCtx = ctx;
         C11EncoderFactory *encoders = [[C11EncoderFactory alloc] init];
@@ -427,12 +460,20 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         };
         dispatch_async(_queue, ^{
           [self connect];
+          if (getenv("C11_PUBLISHER_DEBUG")) {
+              [self startStats];
+          }
         });
     }
     return self;
 }
 
 - (void)pushPixelBuffer:(CVPixelBufferRef)pixelBuffer timestampNs:(int64_t)ts {
+    static uint64_t pushed;
+    pushed++;
+    if (getenv("C11_PUBLISHER_DEBUG") && (pushed % 30) == 0) {
+        fprintf(stderr, "publisher: pushed %llu frames\n", (unsigned long long)pushed);
+    }
     RTCCVPixelBuffer *buffer = [[RTCCVPixelBuffer alloc] initWithPixelBuffer:pixelBuffer];
     RTCVideoFrame *frame = [[RTCVideoFrame alloc] initWithBuffer:buffer
                                                         rotation:RTCVideoRotation_0
@@ -616,7 +657,9 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
                                   @"viewer" : viewer,
                                   @"sdp" : answer.sdp,
                               }];
+                              [last markAnswered:viewer];
                               [last flushPendingIce:viewer pc:pc];
+                              [last flushLocalIce:viewer];
                             }];
                     }];
            }];
@@ -662,6 +705,21 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     [pending removeAllObjects];
 }
 
+- (void)markAnswered:(NSString *)viewer {
+    [_answered addObject:viewer];
+}
+
+- (void)flushLocalIce:(NSString *)viewer {
+    NSMutableArray *pending = _pendingLocal[viewer];
+    if (pending == nil) {
+        return;
+    }
+    for (NSDictionary *json in pending) {
+        [self sendJSON:json];
+    }
+    [pending removeAllObjects];
+}
+
 - (void)closePeer:(NSString *)viewer {
     RTCPeerConnection *pc = _peers[viewer];
     if (pc != nil) {
@@ -669,6 +727,8 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         [_peers removeObjectForKey:viewer];
     }
     [_pendingIce removeObjectForKey:viewer];
+    [_pendingLocal removeObjectForKey:viewer];
+    [_answered removeObject:viewer];
 }
 
 - (void)closeAllPeers {
@@ -677,6 +737,8 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     }
     [_peers removeAllObjects];
     [_pendingIce removeAllObjects];
+    [_pendingLocal removeAllObjects];
+    [_answered removeAllObjects];
 }
 
 #pragma mark RTCPeerConnectionDelegate
@@ -693,14 +755,26 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     if (viewer == nil) {
         return;
     }
+    NSDictionary *json = @{
+        @"type" : @"ice",
+        @"viewer" : viewer,
+        @"candidate" : candidate.sdp ?: @"",
+        @"sdpMid" : candidate.sdpMid ?: @"0",
+        @"sdpMLineIndex" : @(candidate.sdpMLineIndex),
+    };
     dispatch_async(_queue, ^{
-      [self sendJSON:@{
-          @"type" : @"ice",
-          @"viewer" : viewer,
-          @"candidate" : candidate.sdp ?: @"",
-          @"sdpMid" : candidate.sdpMid ?: @"0",
-          @"sdpMLineIndex" : @(candidate.sdpMLineIndex),
-      }];
+      /* The console drops candidates that arrive before the answer; hold them
+       * until the answer has been sent. */
+      if (![self.answered containsObject:viewer]) {
+          NSMutableArray *pending = self.pendingLocal[viewer];
+          if (pending == nil) {
+              pending = [NSMutableArray array];
+              self.pendingLocal[viewer] = pending;
+          }
+          [pending addObject:json];
+          return;
+      }
+      [self sendJSON:json];
     });
 }
 
@@ -784,6 +858,39 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 
 #pragma mark Test pattern
 
+- (void)startStats {
+    if (_statsTimer != nil) {
+        return;
+    }
+    _statsTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
+    dispatch_source_set_timer(_statsTimer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+                              5 * NSEC_PER_SEC, NSEC_PER_SEC);
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(_statsTimer, ^{
+      C11PublisherImpl *strong = weakSelf;
+      if (strong == nil) {
+          return;
+      }
+      for (NSString *viewer in strong.peers.allKeys) {
+          RTCPeerConnection *pc = strong.peers[viewer];
+          [pc statisticsWithCompletionHandler:^(RTCStatisticsReport *report) {
+            for (RTCStatistics *stat in report.statistics.allValues) {
+                if (![stat.type isEqualToString:@"outbound-rtp"]) {
+                    continue;
+                }
+                NSNumber *bytes = (NSNumber *)stat.values[@"bytesSent"];
+                NSNumber *packets = (NSNumber *)stat.values[@"packetsSent"];
+                NSNumber *frames = (NSNumber *)stat.values[@"framesEncoded"];
+                fprintf(stderr, "publisher: stats viewer=%s bytes=%lld packets=%lld frames=%lld\n",
+                        viewer.UTF8String, bytes.longLongValue, packets.longLongValue,
+                        frames.longLongValue);
+            }
+          }];
+      }
+    });
+    dispatch_resume(_statsTimer);
+}
+
 - (void)startPattern {
     if (_timer != nil || _stopped) {
         return;
@@ -845,8 +952,10 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     if (data == NULL || len == 0) {
         return;
     }
-    if (getenv("C11_PUBLISHER_DEBUG") && _frameCount < 3) {
-        fprintf(stderr, "publisher: write au len=%zu\n", len);
+    _frameCount++;
+    if (getenv("C11_PUBLISHER_DEBUG") && (_frameCount % 30) == 0) {
+        fprintf(stderr, "publisher: wrote %llu AUs (last %zu bytes)\n",
+                (unsigned long long)_frameCount, len);
     }
     int64_t ts = (int64_t)(_frameCount++ * 33 * NSEC_PER_MSEC);
     [_decoder decodeAnnexB:data length:len timestampNs:ts];
@@ -854,6 +963,10 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 
 - (void)stop {
     _stopped = YES;
+    if (_statsTimer != nil) {
+        dispatch_source_cancel(_statsTimer);
+        _statsTimer = nil;
+    }
     [self stopPattern];
     [self closeAllPeers];
     [_decoder close];
