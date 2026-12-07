@@ -520,6 +520,8 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 
 @implementation C11PublisherImpl {
     pthread_mutex_t _statsMu;
+    BOOL _reconnectScheduled;
+    int _generation;
 }
 
 - (instancetype)initWithURL:(NSString *)url
@@ -658,14 +660,28 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     if (_stopped) {
         return;
     }
+    /* Every failed control message and every dead socket asks for a reconnect.
+     * Without this guard each request schedules its own retry, and the retries
+     * multiply: the stand once held 37k sockets and 5 GB of connection state. */
+    if (_reconnectScheduled) {
+        return;
+    }
+    _reconnectScheduled = YES;
     _connected = NO;
     [_ws cancel];
     _ws = nil;
     [_session invalidateAndCancel];
     _session = nil;
     [self closeAllPeers];
+    int generation = ++_generation;
+    __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), _queue, ^{
-      [self connect];
+      C11PublisherImpl *strong = weakSelf;
+      if (strong == nil || strong->_stopped || strong->_generation != generation) {
+          return;
+      }
+      strong->_reconnectScheduled = NO;
+      [strong connect];
     });
 }
 
