@@ -161,6 +161,16 @@ int c11_ios_crash_read(c11_ios *ios, const char *udid, const char *name, char **
 void c11_ios_crash_free_names(char **names, size_t count);
 void c11_ios_crash_free_data(char *data);
 
+/* A raw RSD service connection over the native tunnel. The caller owns the
+ * protocol. */
+typedef struct c11_ios_rsd_conn c11_ios_rsd_conn;
+
+int c11_ios_rsd_open(c11_ios *ios, const char *udid, const char *service,
+                     c11_ios_rsd_conn **conn);
+/* The socket descriptor; owned by the connection, valid until close. */
+int c11_ios_rsd_fd(c11_ios *ios, c11_ios_rsd_conn *conn);
+void c11_ios_rsd_close(c11_ios_rsd_conn *conn);
+
 /* Library version, e.g. "0.1.0". */
 
 const char *c11_ios_version(void);

@@ -14,6 +14,7 @@
 #include "axp.h"
 #include "process.h"
 #include "crash.h"
+#include "service.h"
 #include "syslog.h"
 #include "internal.h"
 
@@ -563,6 +564,29 @@ int c11_ios_crash_read(c11_ios *ios, const char *udid, const char *name, char **
 void c11_ios_crash_free_names(char **names, size_t count) { crash_free_names(names, count); }
 
 void c11_ios_crash_free_data(char *data) { free(data); }
+
+int c11_ios_rsd_open(c11_ios *ios, const char *udid, const char *service,
+                     c11_ios_rsd_conn **conn) {
+    if (ios == NULL || udid == NULL || service == NULL || conn == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    *conn = NULL;
+    char err[512] = {0};
+    rsd_service_conn *opened = rsd_service_open(udid, service, err, sizeof(err));
+    if (opened == NULL) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    *conn = (c11_ios_rsd_conn *)opened;
+    return C11_IOS_OK;
+}
+
+int c11_ios_rsd_fd(c11_ios *ios, c11_ios_rsd_conn *conn) {
+    (void)ios;
+    return rsd_service_fd((rsd_service_conn *)conn);
+}
+
+void c11_ios_rsd_close(c11_ios_rsd_conn *conn) { rsd_service_close((rsd_service_conn *)conn); }
 
 int c11_ios_query_device(c11_ios *ios, const char *udid, const char *key,
                          c11_ios_value_cb cb, void *ctx) {
