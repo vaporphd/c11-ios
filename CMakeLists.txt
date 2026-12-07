@@ -31,6 +31,7 @@ add_library(c11_ios STATIC
     src/screenshot.c
     src/hid.c
     src/json.c
+    src/rtp.c
     src/control.c
 )
 target_include_directories(c11_ios
@@ -155,6 +156,10 @@ add_executable(c11-ios-json-test tests/json_test.c)
 target_include_directories(c11-ios-json-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(c11-ios-json-test PRIVATE c11_ios)
 add_test(NAME json COMMAND c11-ios-json-test)
+
+add_executable(c11-ios-rtp-test tests/rtp_test.c)
+target_link_libraries(c11-ios-rtp-test PRIVATE c11_ios)
+add_test(NAME rtp COMMAND c11-ios-rtp-test)
 
 add_executable(c11-ios-control-test tests/control_test.c)
 target_include_directories(c11-ios-control-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

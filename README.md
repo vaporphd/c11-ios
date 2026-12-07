@@ -17,6 +17,7 @@ behaviour are the reference; the code here is written from scratch.
 | M4 | installationproxy, install/uninstall | list, uninstall, AFC read/write (87 KB IPA round trip) and Install all work live |
 | M5 | device process: HID, RTP, HTTP Control API | HID live (Indigo digitizer, buttons, keyboard); HTTP Control API phase 1 live: `/health`, `/touch`, `/button`, `/key`, `/text`, `/screenshot`, `/apps` |
 | M6 | WebRTC publisher (libwebrtc) | prebuilt WebRTC M138 (macOS), H.264 decode + re-encode, offer/answer and ICE over the screen-room WS; test pattern and real AUs verified with viewcheck |
+| M7 | device process in C | RTP depacketizer (`c11_ios_rtp_*`): single NAL, STAP-A, FU-A, parameter sets from Apple's avcC packet; live wiring into the device process is next |
 
 ## Control API
 
@@ -98,7 +99,7 @@ MIT. See [LICENSE](LICENSE).
 ## Checks
 
 ```sh
-make test                 # abi, h2, xpc, xpc-writer, bplist, rsd, axp tests
+make test                 # abi, h2, xpc, xpc-writer, bplist, rsd, axp, rtp tests
 make xcframework          # universal static library + header
 PATH="$HOME/go/bin:$PATH" ./scripts/diff-list.sh   # list matches go-ios
 ```
