@@ -245,10 +245,18 @@ static int ssl_session(int fd, const pair_record *pr, SSLContextRef *out, char *
         snprintf(err, errlen, "tls: SSLCreateContext");
         return -1;
     }
-    static io_ref io; /* the context keeps the pointer, so it must outlive it */
-    io.fd = fd;
+    /* Every context needs its own io_ref: services run concurrently and a
+     * shared static pointer would point at the wrong socket. */
+    io_ref *io = calloc(1, sizeof(*io));
+    if (io == NULL) {
+        CFRelease(ctx);
+        CFRelease(identity);
+        snprintf(err, errlen, "tls: out of memory");
+        return -1;
+    }
+    io->fd = fd;
     SSLSetIOFuncs(ctx, ssl_read, ssl_write);
-    SSLSetConnection(ctx, (SSLConnectionRef)&io);
+    SSLSetConnection(ctx, (SSLConnectionRef)io);
     CFArrayRef certs = CFArrayCreate(kCFAllocatorDefault, (const void **)&identity, 1,
                                      &kCFTypeArrayCallBacks);
     SSLSetCertificate(ctx, certs);
@@ -291,7 +299,9 @@ static int ssl_session(int fd, const pair_record *pr, SSLContextRef *out, char *
             continue;
         }
         snprintf(err, errlen, "tls: handshake failed (%d)", (int)status);
+        SSLClose(ctx);
         CFRelease(ctx);
+        free(io);
         return -1;
     }
     *out = ctx;
@@ -586,9 +596,15 @@ int lockdown_tls_recv(void *vctx, char **out, size_t *out_len, char *err, size_t
 }
 
 void lockdown_tls_end(void *vctx) {
-    if (vctx != NULL) {
-        CFRelease((SSLContextRef)vctx);
+    if (vctx == NULL) {
+        return;
     }
+    SSLContextRef ctx = (SSLContextRef)vctx;
+    SSLConnectionRef conn = NULL;
+    SSLGetConnection(ctx, &conn);
+    SSLClose(ctx);
+    CFRelease(ctx);
+    free((void *)conn);
 }
 
 int lockdown_tls_query(int fd, const pair_record *pr, const char *key, char **out, char *err,
