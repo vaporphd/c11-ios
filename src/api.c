@@ -631,6 +631,18 @@ int c11_ios_service_stream_write(c11_ios *ios, c11_ios_service_stream *stream, c
     return C11_IOS_OK;
 }
 
+int c11_ios_service_stream_shutdown(c11_ios *ios, c11_ios_service_stream *stream) {
+    if (ios == NULL || stream == NULL) {
+        return C11_IOS_ERR_INVALID;
+    }
+    char err[512] = {0};
+    if (service_stream_shutdown((service_stream *)stream, err, sizeof(err)) != 0) {
+        set_error(ios, err);
+        return C11_IOS_ERR_IO;
+    }
+    return C11_IOS_OK;
+}
+
 void c11_ios_service_stream_close(c11_ios_service_stream *stream) {
     service_stream_close((service_stream *)stream);
 }

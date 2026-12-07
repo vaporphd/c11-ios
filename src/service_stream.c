@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "internal.h"
@@ -77,6 +78,18 @@ int service_stream_write(service_stream *stream, const void *buf, size_t len, ch
             return -1;
         }
         off += (size_t)n;
+    }
+    return 0;
+}
+
+int service_stream_shutdown(service_stream *stream, char *err, size_t errlen) {
+    if (stream == NULL || stream->fd < 0) {
+        snprintf(err, errlen, "service stream: no stream");
+        return -1;
+    }
+    if (shutdown(stream->fd, SHUT_RDWR) != 0) {
+        snprintf(err, errlen, "service stream: shutdown: %s", strerror(errno));
+        return -1;
     }
     return 0;
 }

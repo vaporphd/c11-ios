@@ -21,6 +21,8 @@ int service_stream_read(service_stream *stream, void *buf, size_t len, char *err
 /* Writes all len bytes. Returns 0 or -1. */
 int service_stream_write(service_stream *stream, const void *buf, size_t len, char *err,
                          size_t errlen);
+/* Unblocks a pending read without releasing the TLS context. */
+int service_stream_shutdown(service_stream *stream, char *err, size_t errlen);
 void service_stream_close(service_stream *stream);
 
 #endif /* C11_IOS_SERVICE_STREAM_H */

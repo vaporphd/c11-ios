@@ -182,6 +182,8 @@ int c11_ios_service_stream_read(c11_ios *ios, c11_ios_service_stream *stream, vo
                                 size_t len);
 int c11_ios_service_stream_write(c11_ios *ios, c11_ios_service_stream *stream, const void *buf,
                                  size_t len);
+/* Stops a blocked read without destroying the stream. */
+int c11_ios_service_stream_shutdown(c11_ios *ios, c11_ios_service_stream *stream);
 void c11_ios_service_stream_close(c11_ios_service_stream *stream);
 
 /* Library version, e.g. "0.1.0". */
