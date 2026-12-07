@@ -198,8 +198,12 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         (void)hasSPS;
         (void)hasPPS;
         if (getenv("C11_PUBLISHER_DEBUG")) {
-            fprintf(stderr, "decoder: nals=%zu avcc=%zu key=%d sps=%zu pps=%zu\n",
-                    (size_t)0, (size_t)avcc.length, key, self->_spsLen, self->_ppsLen);
+            static uint64_t parsed;
+            if (++parsed % 120 == 0) {
+                fprintf(stderr, "decoder: au=%llu avcc=%zu key=%d sps=%zu pps=%zu\n",
+                        (unsigned long long)parsed, (size_t)avcc.length, key, self->_spsLen,
+                        self->_ppsLen);
+            }
         }
         if (self->_format == NULL || self->_session == NULL) {
             if (![self rebuildFormat]) {
@@ -255,7 +259,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         VTDecodeInfoFlags info = 0;
         OSStatus dec = VTDecompressionSessionDecodeFrame(self->_session, sample, flags,
                                                          (void *)(uintptr_t)ts, &info);
-        if (getenv("C11_PUBLISHER_DEBUG")) {
+        if (getenv("C11_PUBLISHER_DEBUG") && dec != noErr) {
             fprintf(stderr, "decoder: frame status=%d nals=%zu key=%d\n", (int)dec,
                     (size_t)avcc.length, key);
         }
@@ -354,6 +358,28 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 
 @end
 
+#pragma mark - Probe
+
+/* Counts frames that survive the source/adapter stage, so a gap between
+ * "pushed" and the encoder's framesEncoded can be attributed to either side. */
+@interface C11Probe : NSObject <RTCVideoRenderer>
+@property(nonatomic, assign) uint64_t frames;
+@property(nonatomic, assign) int width;
+@property(nonatomic, assign) int height;
+@end
+
+@implementation C11Probe
+- (void)setSize:(CGSize)size {
+    _width = (int)size.width;
+    _height = (int)size.height;
+}
+- (void)renderFrame:(nullable RTCVideoFrame *)frame {
+    if (frame != nil) {
+        _frames++;
+    }
+}
+@end
+
 #pragma mark - Publisher
 
 @interface C11PublisherImpl : NSObject <RTCPeerConnectionDelegate>
@@ -368,6 +394,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 @property(nonatomic, strong) RTCVideoSource *source;
 @property(nonatomic, strong) RTCVideoTrack *track;
 @property(nonatomic, strong) C11Capturer *capturer;
+@property(nonatomic, strong) C11Probe *probe;
 @property(nonatomic, strong) C11Decoder *decoder;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, RTCPeerConnection *> *peers;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<RTCIceCandidate *> *>
@@ -380,6 +407,8 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 @property(nonatomic, assign) BOOL pattern;
 @property(nonatomic, assign) uint64_t frameCount;
 @property(nonatomic, assign) int64_t auTimestampNs;
+@property(nonatomic, assign) uint64_t decodedCount;
+@property(nonatomic, assign) uint64_t pushedCount;
 @property(nonatomic, strong) dispatch_source_t timer;
 @property(nonatomic, strong) dispatch_source_t statsTimer;
 @property(nonatomic, assign) c11_publisher_keyframe_fn onKeyframe;
@@ -446,10 +475,13 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
             fprintf(stderr, "publisher: sender codecs:%s\n", names.UTF8String);
         }
         _source = [_factory videoSourceForScreenCast:YES];
-        [_source adaptOutputFormatToWidth:width height:height fps:fps];
         _capturer = [[C11Capturer alloc] init];
         _capturer.delegate = _source;
         _track = [_factory videoTrackWithSource:_source trackId:@"screen"];
+        if (getenv("C11_PUBLISHER_DEBUG")) {
+            _probe = [[C11Probe alloc] init];
+            [_track addRenderer:_probe];
+        }
         _decoder = [[C11Decoder alloc] init];
         __weak typeof(self) weakSelf = self;
         _decoder.onFrame = ^(CVPixelBufferRef pixelBuffer, int64_t timestampNs) {
@@ -457,6 +489,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
           if (strong == nil) {
               return;
           }
+          strong.decodedCount++;
           [strong pushPixelBuffer:pixelBuffer timestampNs:timestampNs];
         };
         dispatch_async(_queue, ^{
@@ -472,6 +505,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 - (void)pushPixelBuffer:(CVPixelBufferRef)pixelBuffer timestampNs:(int64_t)ts {
     static uint64_t pushed;
     pushed++;
+    _pushedCount++;
     if (getenv("C11_PUBLISHER_DEBUG") && (pushed % 30) == 0) {
         fprintf(stderr, "publisher: pushed %llu frames\n", (unsigned long long)pushed);
     }
@@ -625,6 +659,16 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
                 sdp.UTF8String);
     }
     [pc addTrack:_track streamIds:@[ @"iosdrv-device" ]];
+    /* libwebrtc caps the send stream at 30 fps unless the encoding says
+     * otherwise, even when the source is a screencast. Ask for the rate the
+     * device actually sends. */
+    for (RTCRtpSender *sender in pc.senders) {
+        RTCRtpParameters *params = sender.parameters;
+        for (RTCRtpEncodingParameters *encoding in params.encodings) {
+            encoding.maxFramerate = @(_fps > 0 ? _fps : 60);
+        }
+        sender.parameters = params;
+    }
     _peers[viewer] = pc;
 
     __weak typeof(self) weakSelf = self;
@@ -875,6 +919,14 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
       for (NSString *viewer in strong.peers.allKeys) {
           RTCPeerConnection *pc = strong.peers[viewer];
           [pc statisticsWithCompletionHandler:^(RTCStatisticsReport *report) {
+            fprintf(stderr,
+                    "publisher: rate written=%llu decoded=%llu pushed=%llu "
+                    "source=%llu srcsize=%dx%d\n",
+                    (unsigned long long)strong.frameCount,
+                    (unsigned long long)strong.decodedCount,
+                    (unsigned long long)strong.pushedCount,
+                    (unsigned long long)strong.probe.frames, strong.probe.width,
+                    strong.probe.height);
             for (RTCStatistics *stat in report.statistics.allValues) {
                 if (![stat.type isEqualToString:@"outbound-rtp"]) {
                     continue;
@@ -882,9 +934,17 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
                 NSNumber *bytes = (NSNumber *)stat.values[@"bytesSent"];
                 NSNumber *packets = (NSNumber *)stat.values[@"packetsSent"];
                 NSNumber *frames = (NSNumber *)stat.values[@"framesEncoded"];
-                fprintf(stderr, "publisher: stats viewer=%s bytes=%lld packets=%lld frames=%lld\n",
+                        NSNumber *fps = (NSNumber *)stat.values[@"framesPerSecond"];
+                NSNumber *w = (NSNumber *)stat.values[@"frameWidth"];
+                NSNumber *h = (NSNumber *)stat.values[@"frameHeight"];
+                NSNumber *limit = (NSNumber *)stat.values[@"qualityLimitationResolutionChanges"];
+                NSString *reason = (NSString *)stat.values[@"qualityLimitationReason"];
+                fprintf(stderr,
+                        "publisher: stats viewer=%s bytes=%lld packets=%lld frames=%lld "
+                        "fps=%.1f size=%lldx%lld reason=%s reschanges=%lld\n",
                         viewer.UTF8String, bytes.longLongValue, packets.longLongValue,
-                        frames.longLongValue);
+                        frames.longLongValue, fps.doubleValue, w.longLongValue,
+                        h.longLongValue, reason.UTF8String ?: "-", limit.longLongValue);
             }
           }];
       }
@@ -957,11 +1017,20 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         fprintf(stderr, "publisher: wrote %llu AUs (last %zu bytes)\n",
                 (unsigned long long)_frameCount, len);
     }
-    /* Use the AU's real duration, not a fixed 33 ms: the device sends fewer
-     * frames on a static screen, and a fixed step made the media timeline run
-     * slower than wall time. */
-    int step = duration > 0 ? duration : 33;
-    _auTimestampNs += (int64_t)step * NSEC_PER_MSEC;
+    /* Advance the media clock by the arrival gap, but never by less than one
+     * frame interval: a tunnel read delivers several AUs at once, and
+     * near-zero gaps make the source estimate a runaway frame rate and drop
+     * most of them. The 1/fps floor keeps bursts at the advertised rate and
+     * still tracks wall time when the device slows down. */
+    int floorMs = 1000 / (_fps > 0 ? _fps : 60);
+    int stepMs = duration > 0 ? duration : floorMs;
+    if (stepMs < floorMs) {
+        stepMs = floorMs;
+    }
+    if (stepMs > 1000) {
+        stepMs = 1000;
+    }
+    _auTimestampNs += (int64_t)stepMs * NSEC_PER_MSEC;
     [_decoder decodeAnnexB:data length:len timestampNs:_auTimestampNs];
 }
 
