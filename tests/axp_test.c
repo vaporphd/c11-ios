@@ -80,6 +80,19 @@ static void test_request_archive(void) {
     const bpl_value *class_uid = bpl_dict_get(root, "$class");
     CHECK(class_uid != NULL && class_uid->kind == BPL_UID);
     CHECK(class_uid->uid < objects->item_count);
+    const bpl_value *translation_uid = bpl_dict_get(root, "translation");
+    CHECK(translation_uid != NULL && translation_uid->kind == BPL_UID);
+    const bpl_value *translation = objects->items[translation_uid->uid];
+    CHECK(translation != NULL && translation->kind == BPL_DICT);
+    const bpl_value *pid = bpl_dict_get(translation, "pid");
+    CHECK(pid != NULL && pid->kind == BPL_INT && pid->integer == 4242);
+    const bpl_value *is_app = bpl_dict_get(translation, "isApplicationElement");
+    CHECK(is_app != NULL && is_app->kind == BPL_BOOL && !is_app->boolean);
+    const bpl_value *oid_uid = bpl_dict_get(translation, "objectID");
+    CHECK(oid_uid != NULL && oid_uid->kind == BPL_UID);
+    const bpl_value *oid = objects->items[oid_uid->uid];
+    CHECK(oid != NULL && oid->kind == BPL_INT && (uint64_t)oid->integer == 0x1234);
+
     const bpl_value *meta = objects->items[class_uid->uid];
     const bpl_value *classname = bpl_dict_get(meta, "$classname");
     CHECK(classname != NULL && classname->kind == BPL_STRING);

@@ -747,8 +747,9 @@ size_t axp_build_request(const axp_request *request, uint8_t *out, size_t cap) {
         }
         const char *keys[] = {"$class", "bridgeDelegateToken", "didPopuldateAppInfo",
                               "isApplicationElement", "objectID", "pid", "rawElementData"};
-        bpl_obj *values[] = {bpl_uid(object_class), bpl_uid(0), bpl_bool(0), bpl_bool(is_app),
-                             bpl_uid(object_id), bpl_int(pid), bpl_uid(0)};
+        bpl_obj *values[] = {bpl_uid(object_class), bpl_uid(0), bpl_bool(0),
+                             bpl_bool(request->object->is_app), bpl_uid(object_id),
+                             bpl_int(request->object->pid), bpl_uid(0)};
         translation = put_dict(&b, keys, values, 7);
         if (translation == (size_t)-1) {
             bpl_arch_free(b.arch);

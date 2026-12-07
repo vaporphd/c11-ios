@@ -159,6 +159,26 @@ int main(void) {
         bpl_value_free(v);
     }
 
+    /* UTF-16BE strings (Apple uses them for non-ASCII labels) decode to UTF-8. */
+    {
+        uint8_t wide[44];
+        memset(wide, 0, sizeof(wide));
+        memcpy(wide, "bplist00", 8);
+        wide[8] = 0x61; /* UTF-16BE string, one code unit */
+        wide[9] = 0x00;
+        wide[10] = 0xb0; /* U+00B0 DEGREE SIGN */
+        wide[11] = 8;    /* offset table entry */
+        wide[18] = 1;    /* offset size */
+        wide[19] = 1;    /* ref size */
+        wide[27] = 1;    /* object count */
+        wide[43] = 11;   /* offset table position */
+        bpl_value *v = bpl_decode(wide, sizeof(wide));
+        CHECK(v != NULL);
+        CHECK(v->kind == BPL_STRING);
+        CHECK(strcmp(v->string, "\xc2\xb0") == 0);
+        bpl_value_free(v);
+    }
+
     /* Large data bodies must not hit the small-body fast path. */
     {
         uint8_t *blob = malloc(4096);

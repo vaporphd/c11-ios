@@ -624,15 +624,51 @@ static bpl_value *decode_object(decoder *d, uint64_t index, int depth) {
             n = (size_t)read_be(d->p + pos + 1, len_bytes);
             pos += 1 + len_bytes;
         }
-        if (pos + n > d->len) {
+        size_t bytes = type == 0x6 ? n * 2 : n;
+        if (pos + bytes > d->len) {
             return NULL;
         }
         v = new_value(BPL_STRING);
         if (v) {
-            v->string = malloc(n + 1);
-            if (v->string) {
-                memcpy(v->string, d->p + pos, n);
-                v->string[n] = 0;
+            if (type == 0x6) {
+                /* UTF-16BE code units; decode to UTF-8 for C callers. */
+                v->string = malloc(n * 3 + 1);
+                if (v->string != NULL) {
+                    size_t out = 0;
+                    for (size_t i = 0; i < n; i++) {
+                        uint32_t unit = (uint32_t)read_be(d->p + pos + i * 2, 2);
+                        uint32_t cp = unit;
+                        if (unit >= 0xd800 && unit <= 0xdbff && i + 1 <= n - 1) {
+                            uint32_t low = (uint32_t)read_be(d->p + pos + (i + 1) * 2, 2);
+                            if (low >= 0xdc00 && low <= 0xdfff) {
+                                cp = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
+                                i++;
+                            }
+                        }
+                        if (cp < 0x80) {
+                            v->string[out++] = (char)cp;
+                        } else if (cp < 0x800) {
+                            v->string[out++] = (char)(0xc0 | (cp >> 6));
+                            v->string[out++] = (char)(0x80 | (cp & 0x3f));
+                        } else if (cp < 0x10000) {
+                            v->string[out++] = (char)(0xe0 | (cp >> 12));
+                            v->string[out++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+                            v->string[out++] = (char)(0x80 | (cp & 0x3f));
+                        } else {
+                            v->string[out++] = (char)(0xf0 | (cp >> 18));
+                            v->string[out++] = (char)(0x80 | ((cp >> 12) & 0x3f));
+                            v->string[out++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+                            v->string[out++] = (char)(0x80 | (cp & 0x3f));
+                        }
+                    }
+                    v->string[out] = 0;
+                }
+            } else {
+                v->string = malloc(n + 1);
+                if (v->string) {
+                    memcpy(v->string, d->p + pos, n);
+                    v->string[n] = 0;
+                }
             }
         }
         break;
