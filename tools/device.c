@@ -59,6 +59,9 @@ typedef struct {
     int decode_stall_seconds;
     uint64_t key_requests;
     uint64_t decoder_resets;
+    uint64_t capture_restarts;
+    uint64_t last_capture_aus;
+    int capture_stall_seconds;
     time_t last_key_request;
     int key_requests_since_decode;
 } device;
@@ -303,6 +306,12 @@ static void metrics(json_writer *w, void *ctx) {
     jw_element(w);
     jw_key(w, "decoder_resets");
     jw_int(w, (long long)decoder_resets);
+    pthread_mutex_lock(&d->stats_mu);
+    uint64_t capture_restarts = d->capture_restarts;
+    pthread_mutex_unlock(&d->stats_mu);
+    jw_element(w);
+    jw_key(w, "capture_restarts");
+    jw_int(w, (long long)capture_restarts);
 }
 
 static int reopen_screen(device *d, const char *udid) {
@@ -502,6 +511,32 @@ int main(int argc, char **argv) {
             }
             pthread_mutex_unlock(&d.screen_mu);
         }
+        /* Input is active but capture produced no new access units: the
+         * display stream wedged while still reporting alive. */
+        uint64_t hid_calls = 0;
+        time_t hid_last = 0;
+        control_hid_stats(d.control, &hid_calls, &hid_last);
+        int input_active = hid_last != 0 && time(NULL) - hid_last <= 2;
+        int restart_capture = 0;
+        if (input_active && st.aus == d.last_capture_aus) {
+            d.capture_stall_seconds++;
+            if (d.capture_stall_seconds >= 8) {
+                restart_capture = 1;
+                d.capture_stall_seconds = 0;
+            }
+        } else {
+            d.capture_stall_seconds = 0;
+        }
+        d.last_capture_aus = st.aus;
+        if (restart_capture) {
+            fprintf(stderr, "c11-ios-device: capture stalled with active input, restarting screen\n");
+            fflush(stderr);
+            pthread_mutex_lock(&d.stats_mu);
+            d.capture_restarts++;
+            pthread_mutex_unlock(&d.stats_mu);
+            reopen_screen(&d, udid);
+        }
+
         if (restart_decode) {
             fprintf(stderr, "c11-ios-device: decoder wedged, resetting decoder\n");
             fflush(stderr);

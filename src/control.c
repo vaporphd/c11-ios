@@ -57,6 +57,7 @@ struct control_server {
     uint64_t hid_slow;
     uint64_t hid_max_ms;
     uint64_t hid_last_ms;
+    time_t hid_last_at;
     pthread_cond_t done;
     int refs;
     int stopping;
@@ -365,6 +366,7 @@ static void record_hid(control_server *s, uint64_t ms) {
     pthread_mutex_lock(&s->hid_stats_mu);
     s->hid_calls++;
     s->hid_last_ms = ms;
+    s->hid_last_at = time(NULL);
     if (ms >= 100) {
         s->hid_slow++;
     }
@@ -1635,6 +1637,20 @@ fail:
 }
 
 int control_port(const control_server *s) { return s != NULL ? s->port : 0; }
+
+void control_hid_stats(control_server *s, uint64_t *calls, time_t *last_at) {
+    if (s == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&s->hid_stats_mu);
+    if (calls != NULL) {
+        *calls = s->hid_calls;
+    }
+    if (last_at != NULL) {
+        *last_at = s->hid_last_at;
+    }
+    pthread_mutex_unlock(&s->hid_stats_mu);
+}
 
 void control_stop(control_server *s) {
     if (s == NULL) {
