@@ -590,6 +590,13 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
             fprintf(stderr, "publisher: sender codecs:%s\n", names.UTF8String);
         }
         _source = [_factory videoSourceForScreenCast:YES];
+        /* The device sends 60 fps, but the source adapter and the re-encoder
+         * do not need all of them: during a long drag the pipeline fell
+         * behind, the decoder backlog crossed its limit, and frames were
+         * dropped until an IDR. Keep the source at the 30 fps the gate
+         * requires while leaving room for a fast first picture; the decoder
+         * still sees every access unit. */
+        [_source adaptOutputFormatToWidth:_width height:_height fps:(_fps > 0 && _fps < 40 ? _fps : 40)];
         _capturer = [[C11Capturer alloc] init];
         _capturer.delegate = _source;
         _track = [_factory videoTrackWithSource:_source trackId:@"screen"];
