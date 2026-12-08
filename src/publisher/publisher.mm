@@ -415,9 +415,20 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         params[@"level-asymmetry-allowed"] = @"1";
         RTCVideoCodecInfo *forced = [[RTCVideoCodecInfo alloc] initWithName:@"H264"
                                                                   parameters:params];
-        return [self.inner createEncoder:forced];
+        id<RTCVideoEncoder> encoder = [self.inner createEncoder:forced];
+        if (getenv("C11_PUBLISHER_DEBUG")) {
+            fprintf(stderr, "publisher: createEncoder H264 -> %s\n", encoder == nil ? "nil" : "ok");
+            fflush(stderr);
+        }
+        return encoder;
     }
-    return [self.inner createEncoder:info];
+    id<RTCVideoEncoder> encoder = [self.inner createEncoder:info];
+    if (getenv("C11_PUBLISHER_DEBUG")) {
+        fprintf(stderr, "publisher: createEncoder %s -> %s\n", info.name.UTF8String,
+                encoder == nil ? "nil" : "ok");
+        fflush(stderr);
+    }
+    return encoder;
 }
 
 @end
@@ -501,6 +512,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 @property(nonatomic, assign) void *keyframeCtx;
 @property(nonatomic, assign) c11_publisher_viewer_fn onViewer;
 @property(nonatomic, assign) void *viewerCtx;
+@property(nonatomic, strong) RTCCallbackLogger *debugLogger;
 @end
 
 @interface C11PublisherImpl ()
@@ -538,7 +550,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     BOOL _reconnectScheduled;
     int _generation;
     NSInteger _warmupGeneration;
-    int64_t _epochNs;
+    int64_t _lastFrameNs;
 }
 
 - (instancetype)initWithURL:(NSString *)url
@@ -554,7 +566,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         _height = height;
         _fps = fps;
         _queue = dispatch_queue_create("c11.publisher", DISPATCH_QUEUE_SERIAL);
-        _epochNs = c11_monotonic_ns();
+        _lastFrameNs = 0;
         _peers = [NSMutableDictionary dictionary];
         _pendingIce = [NSMutableDictionary dictionary];
         _pendingLocal = [NSMutableDictionary dictionary];
@@ -584,6 +596,12 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         if (getenv("C11_PUBLISHER_DEBUG")) {
             _probe = [[C11Probe alloc] init];
             [_track addRenderer:_probe];
+            _debugLogger = [[RTCCallbackLogger alloc] init];
+            _debugLogger.severity = RTCLoggingSeverityWarning;
+            [_debugLogger start:^(NSString *message) {
+              fprintf(stderr, "webrtc: %s\n", message.UTF8String);
+              fflush(stderr);
+            }];
         }
         _decoder = [[C11Decoder alloc] init];
         [self wireDecoder];
@@ -1312,6 +1330,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         stepMs = 1000;
     }
     _auTimestampNs += (int64_t)stepMs * NSEC_PER_MSEC;
+    _lastFrameNs = c11_monotonic_ns();
     [_decoder decodeAnnexB:data length:len timestampNs:_auTimestampNs];
 }
 
@@ -1348,13 +1367,22 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     if (pixel == NULL) {
         return;
     }
-    /* Replays are pushed on a timer, not on a source frame. Stamping them with
-     * a fixed frame interval made the media timeline fall behind wall time by
-     * ~1.2 s per viewer join (50 replays at 40 ms), and the encoder then
-     * released frames in batches. Stamp by the clock instead; real access
-     * units keep advancing by their RTP delta. */
-    int64_t wallNs = c11_monotonic_ns() - _epochNs;
-    _auTimestampNs = wallNs > _auTimestampNs ? wallNs : _auTimestampNs + 1;
+    /* Replays are pushed on a timer, not on a source frame. Advance the media
+     * timeline by the time since the last frame, within one frame interval:
+     * a fixed step drifts from the real cadence, and jumping to wall time can
+     * invert the delta and stamp replays 1 ns apart, which drives the encoder
+     * frame-rate estimate to hundreds of fps and makes H.264 encoding fail. */
+    int64_t floorNs = (int64_t)(1000 / (_fps > 0 ? _fps : 60)) * NSEC_PER_MSEC;
+    int64_t now = c11_monotonic_ns();
+    int64_t delta = _lastFrameNs > 0 ? now - _lastFrameNs : floorNs;
+    if (delta < NSEC_PER_MSEC) {
+        delta = NSEC_PER_MSEC;
+    }
+    if (delta > 100 * NSEC_PER_MSEC) {
+        delta = floorNs;
+    }
+    _lastFrameNs = now;
+    _auTimestampNs += delta;
     [self pushPixelBuffer:pixel timestampNs:_auTimestampNs];
     CVPixelBufferRelease(pixel);
 }
