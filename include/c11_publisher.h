@@ -44,6 +44,10 @@ int c11_publisher_set_viewer_callback(c11_publisher *publisher,
  * the screen is static and the device has not produced a keyframe yet. */
 int c11_publisher_replay_last(c11_publisher *publisher);
 
+/* Recreates the H.264 decoder. VideoToolbox occasionally wedges after long
+ * sessions; peers and the encoder keep working, only the decoder is reset. */
+int c11_publisher_reset_decoder(c11_publisher *publisher);
+
 /* Publishes a synthetic moving pattern instead of decoded frames (smoke test). */
 int c11_publisher_test_pattern(c11_publisher *publisher, int enabled);
 

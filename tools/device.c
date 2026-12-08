@@ -58,6 +58,7 @@ typedef struct {
     uint64_t last_decoded;
     int decode_stall_seconds;
     uint64_t key_requests;
+    uint64_t decoder_resets;
     time_t last_key_request;
     int key_requests_since_decode;
 } device;
@@ -296,6 +297,12 @@ static void metrics(json_writer *w, void *ctx) {
     jw_element(w);
     jw_key(w, "decode_stall_s");
     jw_int(w, (long long)decode_stall);
+    pthread_mutex_lock(&d->stats_mu);
+    uint64_t decoder_resets = d->decoder_resets;
+    pthread_mutex_unlock(&d->stats_mu);
+    jw_element(w);
+    jw_key(w, "decoder_resets");
+    jw_int(w, (long long)decoder_resets);
 }
 
 static int reopen_screen(device *d, const char *udid) {
@@ -496,9 +503,19 @@ int main(int argc, char **argv) {
             pthread_mutex_unlock(&d.screen_mu);
         }
         if (restart_decode) {
-            fprintf(stderr, "c11-ios-device: decoder wedged, restarting media\n");
+            fprintf(stderr, "c11-ios-device: decoder wedged, resetting decoder\n");
             fflush(stderr);
-            reopen_screen(&d, udid);
+            pthread_mutex_lock(&d.stats_mu);
+            d.decoder_resets++;
+            pthread_mutex_unlock(&d.stats_mu);
+            if (d.publisher != NULL) {
+                c11_publisher_reset_decoder(d.publisher);
+            }
+            pthread_mutex_lock(&d.screen_mu);
+            if (d.screen != NULL) {
+                c11_ios_screen_request_keyframe(d.screen);
+            }
+            pthread_mutex_unlock(&d.screen_mu);
         }
 
         int restart_stalled = 0;
