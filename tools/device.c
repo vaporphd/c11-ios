@@ -54,10 +54,19 @@ typedef struct {
     uint64_t media_restarts;
     int media_restarts_2min;
     time_t media_window_start;
+    uint64_t last_written;
+    uint64_t last_decoded;
+    int decode_stall_seconds;
+    uint64_t key_requests;
 } device;
 
 static void on_keyframe_request(void *ctx) {
     device *d = ctx;
+    /* No cached AU: replay the last decoded frame so the viewer sees the
+     * static screen, then ask the device for a fresh IDR. */
+    if (d->publisher != NULL) {
+        c11_publisher_replay_last(d->publisher);
+    }
     pthread_mutex_lock(&d->screen_mu);
     if (d->screen != NULL) {
         c11_ios_screen_request_keyframe(d->screen);
@@ -126,6 +135,9 @@ static void on_viewer(void *ctx, const char *viewer) {
         }
         free(copy);
         return;
+    }
+    if (d->publisher != NULL) {
+        c11_publisher_replay_last(d->publisher);
     }
     pthread_mutex_lock(&d->screen_mu);
     if (d->screen != NULL) {
@@ -272,6 +284,16 @@ static void metrics(json_writer *w, void *ctx) {
     jw_element(w);
     jw_key(w, "unhealthy");
     jw_bool(w, unhealthy);
+    pthread_mutex_lock(&d->stats_mu);
+    uint64_t key_requests = d->key_requests;
+    int decode_stall = d->decode_stall_seconds;
+    pthread_mutex_unlock(&d->stats_mu);
+    jw_element(w);
+    jw_key(w, "key_requests");
+    jw_int(w, (long long)key_requests);
+    jw_element(w);
+    jw_key(w, "decode_stall_s");
+    jw_int(w, (long long)decode_stall);
 }
 
 static int reopen_screen(device *d, const char *udid) {
@@ -427,6 +449,35 @@ int main(int argc, char **argv) {
                 active_viewers++;
             }
         }
+
+        /* The decoder stops producing frames when the reference chain breaks
+         * and the device gives no periodic IDR. Ask for one before the stream
+         * looks dead for the whole chunk. */
+        int need_key = 0;
+        pthread_mutex_lock(&d.stats_mu);
+        if (pub.viewer_count > 0 && d.written > d.last_written &&
+            pub.decoded == d.last_decoded) {
+            d.decode_stall_seconds++;
+            if (d.decode_stall_seconds >= 1) {
+                need_key = 1;
+            }
+        } else {
+            d.decode_stall_seconds = 0;
+        }
+        d.last_written = d.written;
+        d.last_decoded = pub.decoded;
+        if (need_key) {
+            d.key_requests++;
+        }
+        pthread_mutex_unlock(&d.stats_mu);
+        if (need_key) {
+            pthread_mutex_lock(&d.screen_mu);
+            if (d.screen != NULL) {
+                c11_ios_screen_request_keyframe(d.screen);
+            }
+            pthread_mutex_unlock(&d.screen_mu);
+        }
+
         int restart_stalled = 0;
         pthread_mutex_lock(&d.stats_mu);
         /* Require a working baseline: a viewer that has not received a single

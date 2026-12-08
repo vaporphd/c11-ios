@@ -40,6 +40,10 @@ int c11_publisher_write(c11_publisher *publisher, const uint8_t *au, size_t len,
 int c11_publisher_set_viewer_callback(c11_publisher *publisher,
                                       c11_publisher_viewer_fn on_viewer, void *ctx);
 
+/* Re-pushes the last decoded frame so a new viewer gets a picture even when
+ * the screen is static and the device has not produced a keyframe yet. */
+int c11_publisher_replay_last(c11_publisher *publisher);
+
 /* Publishes a synthetic moving pattern instead of decoded frames (smoke test). */
 int c11_publisher_test_pattern(c11_publisher *publisher, int enabled);
 
