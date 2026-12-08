@@ -508,6 +508,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 - (void)flushLocalIce:(NSString *)viewer;
 - (void)markAnswered:(NSString *)viewer;
 - (void)notifyViewer:(NSString *)viewer;
+- (void)startViewerWarmup;
 - (void)closePeer:(NSString *)viewer;
 - (void)closeAllPeers;
 - (void)sendJSON:(NSDictionary *)message;
@@ -527,6 +528,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     CVPixelBufferRef _lastPixel;
     BOOL _reconnectScheduled;
     int _generation;
+    NSInteger _warmupGeneration;
 }
 
 - (instancetype)initWithURL:(NSString *)url
@@ -758,6 +760,13 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
                 sdp.UTF8String);
     }
     [pc addTrack:_track streamIds:@[ @"iosdrv-device" ]];
+    /* The first keyframe a viewer receives is paced by the starting bandwidth
+     * estimate, which begins low and ramps slowly: ~100 ms per frame on a
+     * static screen. The stand is local and the estimate is not a real
+     * constraint at join time, so start it high enough to burst the keyframe. */
+    [pc setBweMinBitrateBps:@(300 * 1000)
+          currentBitrateBps:@(8 * 1000 * 1000)
+              maxBitrateBps:@(12 * 1000 * 1000)];
     /* libwebrtc caps the send stream at 30 fps unless the encoding says
      * otherwise, even when the source is a screencast. Ask for the rate the
      * device actually sends. */
@@ -810,9 +819,37 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
            }];
 }
 
+/* A new peer's encoder emits its first frame as a keyframe, but it only starts
+ * once the transport is up. The replay pushed when the answer is ready often
+ * lands before that and is dropped; on a static screen no further access units
+ * follow, so the viewer waits seconds for a picture (or never gets one). Repeat
+ * the cached frame for two seconds so an encoder that comes up late still has
+ * something to encode. */
+- (void)startViewerWarmup {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_queue, ^{
+      C11PublisherImpl *strong = weakSelf;
+      if (strong == nil) {
+          return;
+      }
+      NSInteger generation = ++strong->_warmupGeneration;
+      for (int i = 0; i < 50; i++) {
+          dispatch_after(
+              dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 40 * NSEC_PER_MSEC), strong.queue, ^{
+                C11PublisherImpl *inner = weakSelf;
+                if (inner == nil || inner->_stopped || inner->_warmupGeneration != generation) {
+                    return;
+                }
+                [inner replayLastFrame];
+              });
+      }
+    });
+}
+
 - (void)notifyViewer:(NSString *)viewer {
     c11_publisher_viewer_fn fn = _onViewer;
     void *ctx = _viewerCtx;
+    [self startViewerWarmup];
     if (fn == NULL) {
         return;
     }
