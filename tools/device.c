@@ -44,6 +44,8 @@ typedef struct {
     int width;
     int height;
     uint64_t written;
+    uint32_t last_rtp_ts;
+    int have_rtp_ts;
 
     /* media watchdog */
     uint64_t last_aus;
@@ -81,9 +83,20 @@ static void on_au(void *ctx, const c11_ios_rtp_au *au) {
         }
     }
     if (d->publisher != NULL) {
-        /* The publisher builds its own timeline; a duration of 0 asks it to
-         * use one frame interval. */
-        if (c11_publisher_write(d->publisher, au->data, au->len, 0) == 0) {
+        /* Feed the real RTP delta: the publisher used a fixed frame interval,
+         * so bursty arrival drifted away from wall time and the encoder
+         * released frames in two-second batches. */
+        int duration_ms = 0;
+        if (d->have_rtp_ts) {
+            uint32_t delta = au->timestamp - d->last_rtp_ts;
+            duration_ms = (int)((uint64_t)delta * 1000ull / 90000ull);
+            if (duration_ms <= 0) {
+                duration_ms = 1;
+            }
+        }
+        d->last_rtp_ts = au->timestamp;
+        d->have_rtp_ts = 1;
+        if (c11_publisher_write(d->publisher, au->data, au->len, duration_ms) == 0) {
             d->written++;
         }
     }
