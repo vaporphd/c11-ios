@@ -20,10 +20,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "c11_publisher.h"
 
 static char kViewerKey;
+
+/* Monotonic clock used to stamp replayed frames, so the media timeline tracks
+ * wall time instead of a fixed frame interval. */
+static int64_t c11_monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
 
 @class C11PublisherImpl;
 
@@ -529,6 +538,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     BOOL _reconnectScheduled;
     int _generation;
     NSInteger _warmupGeneration;
+    int64_t _epochNs;
 }
 
 - (instancetype)initWithURL:(NSString *)url
@@ -544,6 +554,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         _height = height;
         _fps = fps;
         _queue = dispatch_queue_create("c11.publisher", DISPATCH_QUEUE_SERIAL);
+        _epochNs = c11_monotonic_ns();
         _peers = [NSMutableDictionary dictionary];
         _pendingIce = [NSMutableDictionary dictionary];
         _pendingLocal = [NSMutableDictionary dictionary];
@@ -820,11 +831,11 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 }
 
 /* A new peer's encoder emits its first frame as a keyframe, but it only starts
- * once the transport is up. The replay pushed when the answer is ready often
- * lands before that and is dropped; on a static screen no further access units
- * follow, so the viewer waits seconds for a picture (or never gets one). Repeat
- * the cached frame for two seconds so an encoder that comes up late still has
- * something to encode. */
+ * once the transport is up. A replay pushed at answer time often lands before
+ * that and is dropped; on a static screen no further access units follow, so
+ * the viewer waits seconds for a picture (or never gets one). Push the cached
+ * frame a few times right after the peer connects: an encoder that comes up
+ * still has something to encode. */
 - (void)startViewerWarmup {
     __weak typeof(self) weakSelf = self;
     dispatch_async(_queue, ^{
@@ -833,7 +844,12 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
           return;
       }
       NSInteger generation = ++strong->_warmupGeneration;
-      for (int i = 0; i < 50; i++) {
+      int frames = 8;
+      const char *env = getenv("C11_WARMUP_FRAMES");
+      if (env != NULL) {
+          frames = atoi(env);
+      }
+      for (int i = 0; i < frames; i++) {
           dispatch_after(
               dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 40 * NSEC_PER_MSEC), strong.queue, ^{
                 C11PublisherImpl *inner = weakSelf;
@@ -849,7 +865,6 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 - (void)notifyViewer:(NSString *)viewer {
     c11_publisher_viewer_fn fn = _onViewer;
     void *ctx = _viewerCtx;
-    [self startViewerWarmup];
     if (fn == NULL) {
         return;
     }
@@ -978,12 +993,18 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 
 - (void)peerConnection:(RTCPeerConnection *)peerConnection
     didChangeConnectionState:(RTCPeerConnectionState)newState {
-    if (newState != RTCPeerConnectionStateFailed &&
-        newState != RTCPeerConnectionStateClosed) {
-        return;
-    }
     NSString *viewer = objc_getAssociatedObject(peerConnection, &kViewerKey);
     if (viewer == nil) {
+        return;
+    }
+    if (newState == RTCPeerConnectionStateConnected) {
+        /* The encoder starts when the transport is up; feed it the cached
+         * frame now, not at answer time when the replay would be dropped. */
+        [self startViewerWarmup];
+        return;
+    }
+    if (newState != RTCPeerConnectionStateFailed &&
+        newState != RTCPeerConnectionStateClosed) {
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -1327,8 +1348,13 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     if (pixel == NULL) {
         return;
     }
-    int floorMs = 1000 / (_fps > 0 ? _fps : 60);
-    _auTimestampNs += (int64_t)floorMs * NSEC_PER_MSEC;
+    /* Replays are pushed on a timer, not on a source frame. Stamping them with
+     * a fixed frame interval made the media timeline fall behind wall time by
+     * ~1.2 s per viewer join (50 replays at 40 ms), and the encoder then
+     * released frames in batches. Stamp by the clock instead; real access
+     * units keep advancing by their RTP delta. */
+    int64_t wallNs = c11_monotonic_ns() - _epochNs;
+    _auTimestampNs = wallNs > _auTimestampNs ? wallNs : _auTimestampNs + 1;
     [self pushPixelBuffer:pixel timestampNs:_auTimestampNs];
     CVPixelBufferRelease(pixel);
 }
