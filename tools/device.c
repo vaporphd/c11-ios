@@ -408,10 +408,18 @@ int main(int argc, char **argv) {
         if (d.publisher != NULL) {
             c11_publisher_get_stats(d.publisher, &pub);
         }
+        int active_viewers = 0;
+        for (int i = 0; i < pub.viewer_count; i++) {
+            if (pub.viewer[i].connected) {
+                active_viewers++;
+            }
+        }
         int restart_stalled = 0;
         pthread_mutex_lock(&d.stats_mu);
-        if (have && pub.viewer_count > 0 && st.aus > d.last_aus &&
-            pub.frames_encoded == d.last_encoded) {
+        /* Require a working baseline: a viewer that has not received a single
+         * encoded frame is a first-frame problem, not a mid-stream stall. */
+        if (have && active_viewers > 0 && pub.frames_encoded > 0 &&
+            st.aus > d.last_aus && pub.frames_encoded == d.last_encoded) {
             d.stalled_seconds++;
             if (d.stalled_seconds >= 8) {
                 restart_stalled = 1;
