@@ -447,7 +447,18 @@ int hid_session_touch(hid_session *s, int type, uint16_t x, uint16_t y, char *er
         return -1;
     }
     if (type == 2) {
-        usleep(60 * 1000);
+        /* Hold the contact for the shortest time iOS still reads as a tap.
+         * The release is what the app acts on, so this hold sits directly in
+         * the tap-to-frame latency. */
+        int hold_ms = 20;
+        const char *env = getenv("C11_HID_TAP_HOLD_MS");
+        if (env != NULL) {
+            hold_ms = atoi(env);
+        }
+        if (hold_ms < 10) {
+            hold_ms = 10;
+        }
+        usleep((useconds_t)hold_ms * 1000);
         pthread_mutex_lock(&s->mu);
         rc = touch_event_locked(s, 1, x, y, err, errlen);
         pthread_mutex_unlock(&s->mu);
