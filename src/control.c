@@ -52,6 +52,11 @@ struct control_server {
     /* Serializes HID writes without holding mu: a slow SSL write must not
      * block health checks or other requests. */
     pthread_mutex_t hid_mu;
+    pthread_mutex_t hid_stats_mu;
+    uint64_t hid_calls;
+    uint64_t hid_slow;
+    uint64_t hid_max_ms;
+    uint64_t hid_last_ms;
     pthread_cond_t done;
     int refs;
     int stopping;
@@ -350,6 +355,25 @@ static int parse_uint16(const json_value *v, uint16_t *out) {
     return 0;
 }
 
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+static void record_hid(control_server *s, uint64_t ms) {
+    pthread_mutex_lock(&s->hid_stats_mu);
+    s->hid_calls++;
+    s->hid_last_ms = ms;
+    if (ms >= 100) {
+        s->hid_slow++;
+    }
+    if (ms > s->hid_max_ms) {
+        s->hid_max_ms = ms;
+    }
+    pthread_mutex_unlock(&s->hid_stats_mu);
+}
+
 static void handle_button(control_server *s, int fd, const control_request *req) {
     char err[512] = {0};
     json_value *body = control_json_body(req, err, sizeof(err));
@@ -367,10 +391,12 @@ static void handle_button(control_server *s, int fd, const control_request *req)
     if (state == NULL) {
         state = "press";
     }
+    uint64_t hid_started = now_ms();
     pthread_mutex_lock(&s->hid_mu);
     hid_session *hid = hid_session_get(s, err, sizeof(err));
     int rc = hid ? hid_session_button(hid, name, state, err, sizeof(err)) : -1;
     pthread_mutex_unlock(&s->hid_mu);
+    record_hid(s, now_ms() - hid_started);
     json_free(body);
     if (rc != 0) {
         send_error(fd, 503, err);
@@ -402,10 +428,12 @@ static void handle_touch(control_server *s, int fd, const control_request *req) 
         send_error(fd, 400, "type, x and y are required");
         return;
     }
+    uint64_t hid_started = now_ms();
     pthread_mutex_lock(&s->hid_mu);
     hid_session *hid = hid_session_get(s, err, sizeof(err));
     int rc = hid ? hid_session_touch(hid, touch_type, x, y, err, sizeof(err)) : -1;
     pthread_mutex_unlock(&s->hid_mu);
+    record_hid(s, now_ms() - hid_started);
     json_free(body);
     if (rc != 0) {
         send_error(fd, 503, err);
@@ -453,10 +481,12 @@ static void handle_key(control_server *s, int fd, const control_request *req) {
             list[i] = (uint16_t)n;
         }
     }
+    uint64_t hid_started = now_ms();
     pthread_mutex_lock(&s->hid_mu);
     hid_session *hid = hid_session_get(s, err, sizeof(err));
     int rc = hid ? hid_session_key(hid, list, count, err, sizeof(err)) : -1;
     pthread_mutex_unlock(&s->hid_mu);
+    record_hid(s, now_ms() - hid_started);
     free(list);
     json_free(body);
     if (rc != 0) {
@@ -486,10 +516,12 @@ static void handle_text(control_server *s, int fd, const control_request *req) {
             return;
         }
     }
+    uint64_t hid_started = now_ms();
     pthread_mutex_lock(&s->hid_mu);
     hid_session *hid = hid_session_get(s, err, sizeof(err));
     int rc = hid ? hid_session_text(hid, text, err, sizeof(err)) : -1;
     pthread_mutex_unlock(&s->hid_mu);
+    record_hid(s, now_ms() - hid_started);
     json_free(body);
     if (rc != 0) {
         send_error(fd, 503, err);
@@ -566,6 +598,24 @@ static void handle_health(control_server *s, int fd) {
         jw_key(&w, "metrics");
         jw_object_open(&w);
         s->metrics(&w, s->metrics_ctx);
+        jw_element(&w);
+        jw_key(&w, "hid");
+        jw_object_open(&w);
+        pthread_mutex_lock(&s->hid_stats_mu);
+        jw_element(&w);
+        jw_key(&w, "calls");
+        jw_int(&w, (long long)s->hid_calls);
+        jw_element(&w);
+        jw_key(&w, "slow");
+        jw_int(&w, (long long)s->hid_slow);
+        jw_element(&w);
+        jw_key(&w, "last_ms");
+        jw_int(&w, (long long)s->hid_last_ms);
+        jw_element(&w);
+        jw_key(&w, "max_ms");
+        jw_int(&w, (long long)s->hid_max_ms);
+        pthread_mutex_unlock(&s->hid_stats_mu);
+        jw_object_close(&w);
         jw_object_close(&w);
     }
     jw_object_close(&w);
@@ -1525,6 +1575,7 @@ control_server *control_start(const char *udid, const char *addr, char *err, siz
     pthread_mutex_init(&s->mu, NULL);
     pthread_mutex_init(&s->ax_mu, NULL);
     pthread_mutex_init(&s->hid_mu, NULL);
+    pthread_mutex_init(&s->hid_stats_mu, NULL);
     pthread_cond_init(&s->done, NULL);
     pthread_mutex_init(&s->au_mu, NULL);
     pthread_cond_init(&s->au_cv, NULL);
@@ -1628,6 +1679,7 @@ void control_stop(control_server *s) {
     pthread_mutex_destroy(&s->mu);
     pthread_mutex_destroy(&s->ax_mu);
     pthread_mutex_destroy(&s->hid_mu);
+    pthread_mutex_destroy(&s->hid_stats_mu);
     pthread_cond_destroy(&s->done);
     free(s);
 }
