@@ -49,6 +49,9 @@ struct control_server {
     /* Serializes AX walks without holding mu: a DTX read timeout must not
      * freeze /health, /touch and the rest of the control API. */
     pthread_mutex_t ax_mu;
+    /* Serializes HID writes without holding mu: a slow SSL write must not
+     * block health checks or other requests. */
+    pthread_mutex_t hid_mu;
     pthread_cond_t done;
     int refs;
     int stopping;
@@ -306,6 +309,30 @@ static hid_session *device_hid(control_server *s, char *err, size_t errlen) {
     return s->hid;
 }
 
+/* hid_session_get returns the HID session while the caller holds hid_mu. The
+ * open itself runs without mu so a slow handshake does not block the API. */
+static hid_session *hid_session_get(control_server *s, char *err, size_t errlen) {
+    pthread_mutex_lock(&s->mu);
+    hid_session *hid = s->hid;
+    pthread_mutex_unlock(&s->mu);
+    if (hid != NULL) {
+        return hid;
+    }
+    hid = hid_session_open(s->udid, err, errlen);
+    if (hid == NULL) {
+        return NULL;
+    }
+    pthread_mutex_lock(&s->mu);
+    if (s->hid == NULL) {
+        s->hid = hid;
+    } else {
+        hid_session_close(hid);
+        hid = s->hid;
+    }
+    pthread_mutex_unlock(&s->mu);
+    return hid;
+}
+
 static screenshot_session *device_shot(control_server *s, char *err, size_t errlen) {
     if (s->shot != NULL) {
         return s->shot;
@@ -340,10 +367,10 @@ static void handle_button(control_server *s, int fd, const control_request *req)
     if (state == NULL) {
         state = "press";
     }
-    pthread_mutex_lock(&s->mu);
-    hid_session *hid = device_hid(s, err, sizeof(err));
+    pthread_mutex_lock(&s->hid_mu);
+    hid_session *hid = hid_session_get(s, err, sizeof(err));
     int rc = hid ? hid_session_button(hid, name, state, err, sizeof(err)) : -1;
-    pthread_mutex_unlock(&s->mu);
+    pthread_mutex_unlock(&s->hid_mu);
     json_free(body);
     if (rc != 0) {
         send_error(fd, 503, err);
@@ -375,10 +402,10 @@ static void handle_touch(control_server *s, int fd, const control_request *req) 
         send_error(fd, 400, "type, x and y are required");
         return;
     }
-    pthread_mutex_lock(&s->mu);
-    hid_session *hid = device_hid(s, err, sizeof(err));
+    pthread_mutex_lock(&s->hid_mu);
+    hid_session *hid = hid_session_get(s, err, sizeof(err));
     int rc = hid ? hid_session_touch(hid, touch_type, x, y, err, sizeof(err)) : -1;
-    pthread_mutex_unlock(&s->mu);
+    pthread_mutex_unlock(&s->hid_mu);
     json_free(body);
     if (rc != 0) {
         send_error(fd, 503, err);
@@ -426,10 +453,10 @@ static void handle_key(control_server *s, int fd, const control_request *req) {
             list[i] = (uint16_t)n;
         }
     }
-    pthread_mutex_lock(&s->mu);
-    hid_session *hid = device_hid(s, err, sizeof(err));
+    pthread_mutex_lock(&s->hid_mu);
+    hid_session *hid = hid_session_get(s, err, sizeof(err));
     int rc = hid ? hid_session_key(hid, list, count, err, sizeof(err)) : -1;
-    pthread_mutex_unlock(&s->mu);
+    pthread_mutex_unlock(&s->hid_mu);
     free(list);
     json_free(body);
     if (rc != 0) {
@@ -459,10 +486,10 @@ static void handle_text(control_server *s, int fd, const control_request *req) {
             return;
         }
     }
-    pthread_mutex_lock(&s->mu);
-    hid_session *hid = device_hid(s, err, sizeof(err));
+    pthread_mutex_lock(&s->hid_mu);
+    hid_session *hid = hid_session_get(s, err, sizeof(err));
     int rc = hid ? hid_session_text(hid, text, err, sizeof(err)) : -1;
-    pthread_mutex_unlock(&s->mu);
+    pthread_mutex_unlock(&s->hid_mu);
     json_free(body);
     if (rc != 0) {
         send_error(fd, 503, err);
@@ -1147,11 +1174,13 @@ static void dispatch(control_server *s, int fd, const control_request *req) {
 
     if (strcmp(req->path, "/reset") == 0) {
         if (is_post) {
+            pthread_mutex_lock(&s->hid_mu);
             pthread_mutex_lock(&s->ax_mu);
             pthread_mutex_lock(&s->mu);
             reset_sessions(s);
             pthread_mutex_unlock(&s->mu);
             pthread_mutex_unlock(&s->ax_mu);
+            pthread_mutex_unlock(&s->hid_mu);
             send_response(fd, 204, "application/json", "", 0);
         } else {
             send_error(fd, 405, "method not allowed");
@@ -1495,6 +1524,7 @@ control_server *control_start(const char *udid, const char *addr, char *err, siz
     s->refs = 0;
     pthread_mutex_init(&s->mu, NULL);
     pthread_mutex_init(&s->ax_mu, NULL);
+    pthread_mutex_init(&s->hid_mu, NULL);
     pthread_cond_init(&s->done, NULL);
     pthread_mutex_init(&s->au_mu, NULL);
     pthread_cond_init(&s->au_cv, NULL);
@@ -1570,6 +1600,7 @@ void control_stop(control_server *s) {
         close(s->listen_fd);
         s->listen_fd = -1;
     }
+    pthread_mutex_lock(&s->hid_mu);
     pthread_mutex_lock(&s->ax_mu);
     pthread_mutex_lock(&s->mu);
     while (s->refs > 0) {
@@ -1593,8 +1624,10 @@ void control_stop(control_server *s) {
     }
     pthread_mutex_unlock(&s->mu);
     pthread_mutex_unlock(&s->ax_mu);
+    pthread_mutex_unlock(&s->hid_mu);
     pthread_mutex_destroy(&s->mu);
     pthread_mutex_destroy(&s->ax_mu);
+    pthread_mutex_destroy(&s->hid_mu);
     pthread_cond_destroy(&s->done);
     free(s);
 }
