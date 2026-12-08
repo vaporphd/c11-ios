@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "c11_ios.h"
@@ -36,9 +37,21 @@ typedef struct {
     c11_publisher *publisher;
     control_server *control;
     pthread_mutex_t screen_mu;
+    pthread_mutex_t key_mu;
+    pthread_mutex_t stats_mu;
+    uint8_t *last_key;
+    size_t last_key_len;
     int width;
     int height;
     uint64_t written;
+
+    /* media watchdog */
+    uint64_t last_aus;
+    uint64_t last_encoded;
+    int stalled_seconds;
+    uint64_t media_restarts;
+    int media_restarts_2min;
+    time_t media_window_start;
 } device;
 
 static void on_keyframe_request(void *ctx) {
@@ -56,6 +69,17 @@ static void on_au(void *ctx, const c11_ios_rtp_au *au) {
         return;
     }
     control_publish_au(d->control, au->data, au->len, au->keyframe);
+    if (au->keyframe) {
+        uint8_t *copy = malloc(au->len);
+        if (copy != NULL) {
+            memcpy(copy, au->data, au->len);
+            pthread_mutex_lock(&d->key_mu);
+            free(d->last_key);
+            d->last_key = copy;
+            d->last_key_len = au->len;
+            pthread_mutex_unlock(&d->key_mu);
+        }
+    }
     if (d->publisher != NULL) {
         /* The publisher builds its own timeline; a duration of 0 asks it to
          * use one frame interval. */
@@ -63,6 +87,38 @@ static void on_au(void *ctx, const c11_ios_rtp_au *au) {
             d->written++;
         }
     }
+}
+
+/* on_viewer pushes the cached keyframe to a late viewer, or asks the device
+ * for one when the stream has not produced a keyframe yet. */
+static void on_viewer(void *ctx, const char *viewer) {
+    (void)viewer;
+    device *d = ctx;
+    pthread_mutex_lock(&d->key_mu);
+    uint8_t *copy = NULL;
+    size_t len = d->last_key_len;
+    if (d->last_key != NULL && len > 0) {
+        copy = malloc(len);
+        if (copy != NULL) {
+            memcpy(copy, d->last_key, len);
+        } else {
+            len = 0;
+        }
+    }
+    pthread_mutex_unlock(&d->key_mu);
+
+    if (copy != NULL && len > 0) {
+        if (d->publisher != NULL) {
+            c11_publisher_write(d->publisher, copy, len, 0);
+        }
+        free(copy);
+        return;
+    }
+    pthread_mutex_lock(&d->screen_mu);
+    if (d->screen != NULL) {
+        c11_ios_screen_request_keyframe(d->screen);
+    }
+    pthread_mutex_unlock(&d->screen_mu);
 }
 
 static void metrics(json_writer *w, void *ctx) {
@@ -185,6 +241,24 @@ static void metrics(json_writer *w, void *ctx) {
         jw_object_close(w);
     }
     jw_array_close(w);
+
+    uint64_t media_restarts;
+    int unhealthy, stalled;
+    pthread_mutex_lock(&d->stats_mu);
+    media_restarts = d->media_restarts;
+    stalled = d->stalled_seconds;
+    unhealthy = d->media_restarts_2min >= 3 &&
+                (time(NULL) - d->media_window_start) <= 120;
+    pthread_mutex_unlock(&d->stats_mu);
+    jw_element(w);
+    jw_key(w, "media_restarts");
+    jw_int(w, (long long)media_restarts);
+    jw_element(w);
+    jw_key(w, "stalled_for_ms");
+    jw_int(w, (long long)stalled * 1000);
+    jw_element(w);
+    jw_key(w, "unhealthy");
+    jw_bool(w, unhealthy);
 }
 
 static int reopen_screen(device *d, const char *udid) {
@@ -256,6 +330,8 @@ int main(int argc, char **argv) {
     }
     device d = {.ios = ios, .width = width, .height = height};
     pthread_mutex_init(&d.screen_mu, NULL);
+    pthread_mutex_init(&d.key_mu, NULL);
+    pthread_mutex_init(&d.stats_mu, NULL);
     char err[512] = {0};
 
     d.control = control_start(udid, control_addr, err, sizeof(err));
@@ -278,6 +354,7 @@ int main(int argc, char **argv) {
             c11_ios_destroy(ios);
             return 1;
         }
+        c11_publisher_set_viewer_callback(d.publisher, on_viewer, &d);
         printf("c11-ios-device: publishing to %s\n", signaling);
         fflush(stdout);
     }
@@ -322,6 +399,46 @@ int main(int argc, char **argv) {
             } else {
                 sleep(3);
             }
+        }
+
+        /* Media watchdog: capture keeps producing access units, but the
+         * publisher stopped encoding frames for a connected viewer. */
+        c11_publisher_stats pub;
+        memset(&pub, 0, sizeof(pub));
+        if (d.publisher != NULL) {
+            c11_publisher_get_stats(d.publisher, &pub);
+        }
+        int restart_stalled = 0;
+        pthread_mutex_lock(&d.stats_mu);
+        if (have && pub.viewer_count > 0 && st.aus > d.last_aus &&
+            pub.frames_encoded == d.last_encoded) {
+            d.stalled_seconds++;
+            if (d.stalled_seconds >= 8) {
+                restart_stalled = 1;
+                d.media_restarts++;
+                time_t now = time(NULL);
+                if (d.media_window_start == 0 || now - d.media_window_start > 120) {
+                    d.media_window_start = now;
+                    d.media_restarts_2min = 1;
+                } else {
+                    d.media_restarts_2min++;
+                }
+                d.stalled_seconds = 0;
+                d.last_aus = 0;
+                d.last_encoded = 0;
+            }
+        } else {
+            d.stalled_seconds = 0;
+            d.last_aus = st.aus;
+            d.last_encoded = pub.frames_encoded;
+        }
+        pthread_mutex_unlock(&d.stats_mu);
+        if (restart_stalled) {
+            fprintf(stderr,
+                    "c11-ios-device: publisher stalled (%llu aus, %llu frames), restarting media\n",
+                    (unsigned long long)st.aus, (unsigned long long)pub.frames_encoded);
+            fflush(stderr);
+            reopen_screen(&d, udid);
         }
     }
     printf("c11-ios-device: stopping\n");

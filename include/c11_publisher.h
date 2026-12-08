@@ -23,6 +23,10 @@ typedef struct c11_publisher c11_publisher;
 /* Called when a viewer asks for a keyframe (PLI/FIR). Optional. */
 typedef void (*c11_publisher_keyframe_fn)(void *ctx);
 
+/* Called once a viewer's offer was answered, so the caller can push a fresh
+ * keyframe before the new peer waits for the next screen change. Optional. */
+typedef void (*c11_publisher_viewer_fn)(void *ctx, const char *viewer);
+
 /* signaling_url is ws://host/v1/devices/<udid>/screen?role=publisher. */
 c11_publisher *c11_publisher_create(const char *signaling_url, int width, int height, int fps,
                                     c11_publisher_keyframe_fn on_keyframe, void *ctx,
@@ -30,6 +34,11 @@ c11_publisher *c11_publisher_create(const char *signaling_url, int width, int he
 
 /* Feeds one Annex-B access unit (SPS/PPS included on keyframes). */
 int c11_publisher_write(c11_publisher *publisher, const uint8_t *au, size_t len, int duration_ms);
+
+/* Registers the viewer-connected callback. Safe to call once, before or after
+ * the signaling socket connects. */
+int c11_publisher_set_viewer_callback(c11_publisher *publisher,
+                                      c11_publisher_viewer_fn on_viewer, void *ctx);
 
 /* Publishes a synthetic moving pattern instead of decoded frames (smoke test). */
 int c11_publisher_test_pattern(c11_publisher *publisher, int enabled);

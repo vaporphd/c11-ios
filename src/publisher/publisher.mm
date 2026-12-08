@@ -490,6 +490,8 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 @property(nonatomic, strong) NSMutableDictionary<NSString *, C11ViewerSnapshot *> *viewerStats;
 @property(nonatomic, assign) c11_publisher_keyframe_fn onKeyframe;
 @property(nonatomic, assign) void *keyframeCtx;
+@property(nonatomic, assign) c11_publisher_viewer_fn onViewer;
+@property(nonatomic, assign) void *viewerCtx;
 @end
 
 @interface C11PublisherImpl ()
@@ -505,6 +507,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 - (void)flushPendingIce:(NSString *)viewer pc:(RTCPeerConnection *)pc;
 - (void)flushLocalIce:(NSString *)viewer;
 - (void)markAnswered:(NSString *)viewer;
+- (void)notifyViewer:(NSString *)viewer;
 - (void)closePeer:(NSString *)viewer;
 - (void)closeAllPeers;
 - (void)sendJSON:(NSDictionary *)message;
@@ -806,9 +809,21 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
                               [last markAnswered:viewer];
                               [last flushPendingIce:viewer pc:pc];
                               [last flushLocalIce:viewer];
+                              [last notifyViewer:viewer];
                             }];
                     }];
            }];
+}
+
+- (void)notifyViewer:(NSString *)viewer {
+    c11_publisher_viewer_fn fn = _onViewer;
+    void *ctx = _viewerCtx;
+    if (fn == NULL) {
+        return;
+    }
+    dispatch_async(_queue, ^{
+      fn(ctx, viewer.UTF8String);
+    });
 }
 
 - (void)handleRemoteIce:(NSString *)viewer
@@ -1300,6 +1315,19 @@ int c11_publisher_write(c11_publisher *publisher, const uint8_t *au, size_t len,
     NSData *copy = [NSData dataWithBytes:au length:len];
     dispatch_async(impl.queue, ^{
       [impl writeAnnexB:(const uint8_t *)copy.bytes length:copy.length durationMs:duration_ms];
+    });
+    return 0;
+}
+
+int c11_publisher_set_viewer_callback(c11_publisher *publisher,
+                                      c11_publisher_viewer_fn on_viewer, void *ctx) {
+    if (publisher == NULL) {
+        return -1;
+    }
+    C11PublisherImpl *impl = (__bridge C11PublisherImpl *)publisher->impl;
+    dispatch_async(impl.queue, ^{
+      impl.onViewer = on_viewer;
+      impl.viewerCtx = ctx;
     });
     return 0;
 }
