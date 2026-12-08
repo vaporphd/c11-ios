@@ -11,6 +11,7 @@
 #define C11_IOS_CONTROL_H
 
 #include <stddef.h>
+#include <time.h>
 
 #include "json.h"
 
@@ -49,5 +50,10 @@ void control_publish_au(control_server *server, const void *data, size_t len, in
 
 /* Parses a JSON body; returns NULL with err on failure. */
 json_value *control_json_body(const control_request *req, char *err, size_t errlen);
+
+
+/* Returns the HID call counter and the wall-clock time of the last write, for
+ * the capture watchdog. */
+void control_hid_stats(control_server *s, uint64_t *calls, time_t *last_at);
 
 #endif /* C11_IOS_CONTROL_H */
