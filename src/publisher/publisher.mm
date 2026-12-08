@@ -573,23 +573,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
             [_track addRenderer:_probe];
         }
         _decoder = [[C11Decoder alloc] init];
-        __weak typeof(self) weakSelf = self;
-        _decoder.onFrame = ^(CVPixelBufferRef pixelBuffer, int64_t timestampNs) {
-          C11PublisherImpl *strong = weakSelf;
-          if (strong == nil) {
-              return;
-          }
-          __atomic_add_fetch(&strong->_decodedCount, 1, __ATOMIC_RELAXED);
-          CVPixelBufferRef keep = CVPixelBufferRetain(pixelBuffer);
-          pthread_mutex_lock(&strong->_pixelMu);
-          CVPixelBufferRef old = strong->_lastPixel;
-          strong->_lastPixel = keep;
-          pthread_mutex_unlock(&strong->_pixelMu);
-          if (old != NULL) {
-              CVPixelBufferRelease(old);
-          }
-          [strong pushPixelBuffer:pixelBuffer timestampNs:timestampNs];
-        };
+        [self wireDecoder];
         dispatch_async(_queue, ^{
           [self startStats];
           [self connect];
@@ -1273,6 +1257,32 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     [_decoder decodeAnnexB:data length:len timestampNs:_auTimestampNs];
 }
 
+- (void)wireDecoder {
+    __weak typeof(self) weakSelf = self;
+    _decoder.onFrame = ^(CVPixelBufferRef pixelBuffer, int64_t timestampNs) {
+      C11PublisherImpl *strong = weakSelf;
+      if (strong == nil) {
+          return;
+      }
+      __atomic_add_fetch(&strong->_decodedCount, 1, __ATOMIC_RELAXED);
+      CVPixelBufferRef keep = CVPixelBufferRetain(pixelBuffer);
+      pthread_mutex_lock(&strong->_pixelMu);
+      CVPixelBufferRef old = strong->_lastPixel;
+      strong->_lastPixel = keep;
+      pthread_mutex_unlock(&strong->_pixelMu);
+      if (old != NULL) {
+          CVPixelBufferRelease(old);
+      }
+      [strong pushPixelBuffer:pixelBuffer timestampNs:timestampNs];
+    };
+}
+
+- (void)resetDecoder {
+    [_decoder close];
+    _decoder = [[C11Decoder alloc] init];
+    [self wireDecoder];
+}
+
 - (void)replayLastFrame {
     pthread_mutex_lock(&_pixelMu);
     CVPixelBufferRef pixel = _lastPixel != NULL ? CVPixelBufferRetain(_lastPixel) : NULL;
@@ -1358,6 +1368,17 @@ int c11_publisher_set_viewer_callback(c11_publisher *publisher,
     dispatch_async(impl.queue, ^{
       impl.onViewer = on_viewer;
       impl.viewerCtx = ctx;
+    });
+    return 0;
+}
+
+int c11_publisher_reset_decoder(c11_publisher *publisher) {
+    if (publisher == NULL) {
+        return -1;
+    }
+    C11PublisherImpl *impl = (__bridge C11PublisherImpl *)publisher->impl;
+    dispatch_async(impl.queue, ^{
+      [impl resetDecoder];
     });
     return 0;
 }
