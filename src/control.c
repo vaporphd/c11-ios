@@ -46,6 +46,9 @@ struct control_server {
     int port;
     pthread_t accept_thread;
     pthread_mutex_t mu;
+    /* Serializes AX walks without holding mu: a DTX read timeout must not
+     * freeze /health, /touch and the rest of the control API. */
+    pthread_mutex_t ax_mu;
     pthread_cond_t done;
     int refs;
     int stopping;
@@ -804,10 +807,27 @@ static void emit_tree_node(json_writer *w, const axp_tree *tree, const int *firs
 static void handle_tree(control_server *s, int fd) {
     char err[512] = {0};
     axp_tree tree = {0};
+    pthread_mutex_lock(&s->ax_mu);
     pthread_mutex_lock(&s->mu);
-    axp_session *axp = device_axp(s, err, sizeof(err));
-    int rc = axp ? axp_session_walk(axp, 600, &tree, err, sizeof(err)) : -1;
+    axp_session *axp = s->axp;
     pthread_mutex_unlock(&s->mu);
+    if (axp == NULL) {
+        /* Opening a DTX session can block for seconds when the device is
+         * busy. Do it without mu: the control API must stay responsive. */
+        axp = axp_session_open(s->udid, err, sizeof(err));
+        if (axp != NULL) {
+            pthread_mutex_lock(&s->mu);
+            if (s->axp == NULL) {
+                s->axp = axp;
+            } else {
+                axp_session_close(axp);
+                axp = s->axp;
+            }
+            pthread_mutex_unlock(&s->mu);
+        }
+    }
+    int rc = axp ? axp_session_walk(axp, 600, &tree, err, sizeof(err)) : -1;
+    pthread_mutex_unlock(&s->ax_mu);
     if (rc != 0 || tree.count == 0) {
         axp_tree_free(&tree);
         send_error(fd, 503, err[0] ? err : "AXP walk returned no elements");
@@ -1127,9 +1147,11 @@ static void dispatch(control_server *s, int fd, const control_request *req) {
 
     if (strcmp(req->path, "/reset") == 0) {
         if (is_post) {
+            pthread_mutex_lock(&s->ax_mu);
             pthread_mutex_lock(&s->mu);
             reset_sessions(s);
             pthread_mutex_unlock(&s->mu);
+            pthread_mutex_unlock(&s->ax_mu);
             send_response(fd, 204, "application/json", "", 0);
         } else {
             send_error(fd, 405, "method not allowed");
@@ -1472,6 +1494,7 @@ control_server *control_start(const char *udid, const char *addr, char *err, siz
     s->listen_fd = -1;
     s->refs = 0;
     pthread_mutex_init(&s->mu, NULL);
+    pthread_mutex_init(&s->ax_mu, NULL);
     pthread_cond_init(&s->done, NULL);
     pthread_mutex_init(&s->au_mu, NULL);
     pthread_cond_init(&s->au_cv, NULL);
@@ -1547,6 +1570,7 @@ void control_stop(control_server *s) {
         close(s->listen_fd);
         s->listen_fd = -1;
     }
+    pthread_mutex_lock(&s->ax_mu);
     pthread_mutex_lock(&s->mu);
     while (s->refs > 0) {
         pthread_cond_wait(&s->done, &s->mu);
@@ -1568,7 +1592,9 @@ void control_stop(control_server *s) {
         s->proc = NULL;
     }
     pthread_mutex_unlock(&s->mu);
+    pthread_mutex_unlock(&s->ax_mu);
     pthread_mutex_destroy(&s->mu);
+    pthread_mutex_destroy(&s->ax_mu);
     pthread_cond_destroy(&s->done);
     free(s);
 }
