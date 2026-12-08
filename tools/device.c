@@ -58,6 +58,8 @@ typedef struct {
     uint64_t last_decoded;
     int decode_stall_seconds;
     uint64_t key_requests;
+    time_t last_key_request;
+    int key_requests_since_decode;
 } device;
 
 static void on_keyframe_request(void *ctx) {
@@ -454,28 +456,49 @@ int main(int argc, char **argv) {
          * and the device gives no periodic IDR. Ask for one before the stream
          * looks dead for the whole chunk. */
         int need_key = 0;
+        int restart_decode = 0;
+        time_t request_at = 0;
         pthread_mutex_lock(&d.stats_mu);
         if (pub.viewer_count > 0 && d.written > d.last_written &&
             pub.decoded == d.last_decoded) {
             d.decode_stall_seconds++;
             if (d.decode_stall_seconds >= 1) {
-                need_key = 1;
+                time_t now = time(NULL);
+                /* One PLI per three seconds: an IDR storm is expensive and
+                 * does not help if the reference chain is already broken.
+                 * Three fruitless requests mean the media session is wedged. */
+                if (d.last_key_request == 0 || now - d.last_key_request >= 3) {
+                    d.last_key_request = now;
+                    d.key_requests++;
+                    d.key_requests_since_decode++;
+                    if (d.key_requests_since_decode >= 3) {
+                        d.key_requests_since_decode = 0;
+                        restart_decode = 1;
+                    } else {
+                        need_key = 1;
+                        request_at = now;
+                    }
+                }
             }
         } else {
             d.decode_stall_seconds = 0;
+            d.key_requests_since_decode = 0;
         }
         d.last_written = d.written;
         d.last_decoded = pub.decoded;
-        if (need_key) {
-            d.key_requests++;
-        }
         pthread_mutex_unlock(&d.stats_mu);
+        (void)request_at;
         if (need_key) {
             pthread_mutex_lock(&d.screen_mu);
             if (d.screen != NULL) {
                 c11_ios_screen_request_keyframe(d.screen);
             }
             pthread_mutex_unlock(&d.screen_mu);
+        }
+        if (restart_decode) {
+            fprintf(stderr, "c11-ios-device: decoder wedged, restarting media\n");
+            fflush(stderr);
+            reopen_screen(&d, udid);
         }
 
         int restart_stalled = 0;
