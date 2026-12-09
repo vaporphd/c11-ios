@@ -1565,6 +1565,20 @@ static int parse_addr(const char *addr, char *host, size_t hostlen, char *port, 
     return 0;
 }
 
+/* Warm the HID service off the request path: the first tap otherwise pays for
+ * the session handshake and the dtuhidd warmup gesture (~1 s). */
+static void *hid_prewarm_thread(void *arg) {
+    control_server *s = arg;
+    char err[256] = {0};
+    pthread_mutex_lock(&s->hid_mu);
+    hid_session *hid = hid_session_get(s, err, sizeof(err));
+    if (hid != NULL) {
+        hid_session_warm(hid);
+    }
+    pthread_mutex_unlock(&s->hid_mu);
+    return NULL;
+}
+
 control_server *control_start(const char *udid, const char *addr, char *err, size_t errlen) {
     control_server *s = calloc(1, sizeof(*s));
     if (s == NULL) {
@@ -1626,6 +1640,10 @@ control_server *control_start(const char *udid, const char *addr, char *err, siz
         close(fd);
         s->listen_fd = -1;
         goto fail;
+    }
+    pthread_t warm;
+    if (pthread_create(&warm, NULL, hid_prewarm_thread, s) == 0) {
+        pthread_detach(warm);
     }
     return s;
 

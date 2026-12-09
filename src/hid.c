@@ -417,6 +417,34 @@ static int reconnect_locked(hid_session *s, char *err, size_t errlen) {
     return connect_services(s, err, errlen);
 }
 
+/* dtuhidd drops the first digitizer gesture after a connection; an end event
+ * without a start is ignored and burns that slot. Warm the service once, then
+ * the first real touch does not pay for it. Caller holds s->mu. */
+static void hid_warm_locked(hid_session *s) {
+    if (s->warmed) {
+        return;
+    }
+    char ignored[128] = {0};
+    int wr = send_digitizer(s, 0.5, 0.5, 0, ignored, sizeof(ignored));
+    usleep(60 * 1000);
+    int we = send_digitizer(s, 0.5, 0.5, 2, ignored, sizeof(ignored));
+    if (getenv("C11_HID_DEBUG")) {
+        fprintf(stderr, "hid: warmup start=%d end=%d (%s)\n", wr, we, ignored);
+    }
+    usleep(1000 * 1000);
+    s->warmed = 1;
+}
+
+int hid_session_warm(hid_session *s) {
+    if (s == NULL) {
+        return -1;
+    }
+    pthread_mutex_lock(&s->mu);
+    hid_warm_locked(s);
+    pthread_mutex_unlock(&s->mu);
+    return 0;
+}
+
 int hid_session_touch(hid_session *s, int type, uint16_t x, uint16_t y, char *err, size_t errlen) {
     if (s == NULL) {
         snprintf(err, errlen, "hid: no session");
@@ -427,20 +455,7 @@ int hid_session_touch(hid_session *s, int type, uint16_t x, uint16_t y, char *er
         return -1;
     }
     pthread_mutex_lock(&s->mu);
-    if (!s->warmed) {
-        /* dtuhidd drops the first digitizer gesture after a connection; an
-         * end event without a start is ignored and burns that slot. Send it
-         * lazily so the service is fully initialized first. */
-        char ignored[128] = {0};
-        int wr = send_digitizer(s, 0.5, 0.5, 0, ignored, sizeof(ignored));
-        usleep(60 * 1000);
-        int we = send_digitizer(s, 0.5, 0.5, 2, ignored, sizeof(ignored));
-        if (getenv("C11_HID_DEBUG")) {
-            fprintf(stderr, "hid: warmup start=%d end=%d (%s)\n", wr, we, ignored);
-        }
-        usleep(1000 * 1000);
-        s->warmed = 1;
-    }
+    hid_warm_locked(s);
     int rc = touch_event_locked(s, type == 1 ? 1 : 0, x, y, err, errlen);
     pthread_mutex_unlock(&s->mu);
     if (rc != 0) {
