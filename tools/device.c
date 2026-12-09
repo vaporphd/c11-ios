@@ -331,6 +331,12 @@ static void metrics(json_writer *w, void *ctx) {
     jw_string(w, screen_error);
 }
 
+static int64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 static void record_screen_failure(device *d, const char *why) {
     pthread_mutex_lock(&d->stats_mu);
     d->screen_open_failures++;
@@ -339,6 +345,7 @@ static void record_screen_failure(device *d, const char *why) {
 }
 
 static int reopen_screen(device *d, const char *udid) {
+    int64_t started_ms = mono_ms();
     pthread_mutex_lock(&d->screen_mu);
     c11_ios_screen *old = d->screen;
     d->screen = NULL;
@@ -350,7 +357,8 @@ static int reopen_screen(device *d, const char *udid) {
     if (fresh == NULL) {
         const char *why = c11_ios_last_error(d->ios);
         record_screen_failure(d, why);
-        fprintf(stderr, "c11-ios-device: screen restart failed: %s\n", why);
+        fprintf(stderr, "c11-ios-device: screen restart failed after %lld ms: %s\n",
+                (long long)(mono_ms() - started_ms), why);
         fflush(stderr);
         return -1;
     }
@@ -364,8 +372,8 @@ static int reopen_screen(device *d, const char *udid) {
     c11_ios_screen_stats_t st;
     memset(&st, 0, sizeof(st));
     c11_ios_screen_stats(fresh, &st);
-    fprintf(stderr, "c11-ios-device: screen restarted (payload=%d fps=%d)\n", st.payload_type,
-            st.framerate);
+    fprintf(stderr, "c11-ios-device: screen restarted in %lld ms (payload=%d fps=%d)\n",
+            (long long)(mono_ms() - started_ms), st.payload_type, st.framerate);
     fflush(stderr);
     return 0;
 }
@@ -483,7 +491,10 @@ int main(int argc, char **argv) {
 
     int restarts = 0;
     while (!stop_requested) {
-        sleep(1);
+        /* Half-second poll: a dead screen is noticed (and reopened) a second
+         * sooner. Watchdog counters below count ticks, so their limits are in
+         * half seconds. */
+        usleep(500 * 1000);
         c11_ios_screen_stats_t st;
         memset(&st, 0, sizeof(st));
         pthread_mutex_lock(&d.screen_mu);
@@ -549,7 +560,7 @@ int main(int argc, char **argv) {
         if (pub.viewer_count > 0 && d.written > d.last_written &&
             pub.decoded == d.last_decoded) {
             d.decode_stall_seconds++;
-            if (d.decode_stall_seconds >= 1) {
+            if (d.decode_stall_seconds >= 2) {
                 time_t now = time(NULL);
                 /* One PLI per three seconds: an IDR storm is expensive and
                  * does not help if the reference chain is already broken.
@@ -573,7 +584,7 @@ int main(int argc, char **argv) {
         }
         d.last_written = d.written;
         d.last_decoded = pub.decoded;
-        if (d.decode_slow_seconds >= 3) {
+        if (d.decode_slow_seconds >= 6) {
             d.decode_slow_seconds = 0;
             restart_decode = 1;
         }
@@ -598,7 +609,7 @@ int main(int argc, char **argv) {
             /* Five seconds of active input without a single new access unit
              * is a frozen capture; eight made every such death a multi-second
              * gap in the soak. */
-            if (d.capture_stall_seconds >= 5) {
+            if (d.capture_stall_seconds >= 10) {
                 restart_capture = 1;
                 d.capture_stall_seconds = 0;
             }
@@ -638,7 +649,7 @@ int main(int argc, char **argv) {
         if (have && active_viewers > 0 && pub.frames_encoded > 0 &&
             st.aus > d.last_aus && pub.frames_encoded == d.last_encoded) {
             d.stalled_seconds++;
-            if (d.stalled_seconds >= 8) {
+            if (d.stalled_seconds >= 16) {
                 restart_stalled = 1;
                 d.media_restarts++;
                 time_t now = time(NULL);

@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -41,23 +42,65 @@ static int connect_host(const char *host, int port) {
     return fd;
 }
 
+/* Ports discovered for the current tunnel address. nettop takes about a
+ * second and only the first open per address needs it: a reconnect tries the
+ * cached ports first and falls back to discovery if none answers. */
+static pthread_mutex_t port_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static char port_cache_ip[64];
+static int port_cache_ports[16];
+static int port_cache_count;
+
+static int try_port(const char *ip, int port, const uint8_t uuid[16], rsd_handshake *hs,
+                    char *err, size_t errlen) {
+    int fd = connect_host(ip, port);
+    if (fd < 0) {
+        return -1;
+    }
+    int rc = rsd_handshake_from_fd_uuid(fd, uuid, hs, err, errlen);
+    close(fd);
+    return rc;
+}
+
+static int cached_ports(const char *ip, int *out, int max) {
+    pthread_mutex_lock(&port_cache_mu);
+    int n = 0;
+    if (strcmp(port_cache_ip, ip) == 0) {
+        n = port_cache_count < max ? port_cache_count : max;
+        memcpy(out, port_cache_ports, (size_t)n * sizeof(int));
+    }
+    pthread_mutex_unlock(&port_cache_mu);
+    return n;
+}
+
+static void remember_ports(const char *ip, const int *ports, int count) {
+    pthread_mutex_lock(&port_cache_mu);
+    snprintf(port_cache_ip, sizeof(port_cache_ip), "%s", ip);
+    if (count > 16) {
+        count = 16;
+    }
+    memcpy(port_cache_ports, ports, (size_t)count * sizeof(int));
+    port_cache_count = count;
+    pthread_mutex_unlock(&port_cache_mu);
+}
+
 /* The RSD port is remoted's established connection on the tunnel, not fixed. */
 static int discover_rsd(const char *ip, const uint8_t uuid[16], rsd_handshake *hs, char *err,
                         size_t errlen) {
     int ports[16];
+    int cached = cached_ports(ip, ports, 16);
+    for (int i = 0; i < cached; i++) {
+        if (try_port(ip, ports[i], uuid, hs, err, errlen) == 0) {
+            return 0;
+        }
+    }
     int count = remotepairing_find_ports(ip, ports, 16);
     if (count <= 0) {
         snprintf(err, errlen, "no RSD port on tunnel %s", ip);
         return -1;
     }
     for (int i = 0; i < count; i++) {
-        int fd = connect_host(ip, ports[i]);
-        if (fd < 0) {
-            continue;
-        }
-        int rc = rsd_handshake_from_fd_uuid(fd, uuid, hs, err, errlen);
-        close(fd);
-        if (rc == 0) {
+        if (try_port(ip, ports[i], uuid, hs, err, errlen) == 0) {
+            remember_ports(ip, ports, count);
             return 0;
         }
     }
