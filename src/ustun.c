@@ -281,7 +281,12 @@ failed:
     if (!tun->stop) {
         tun->failed = 1;
         if (tun->err[0] == '\0') {
-            snprintf(tun->err, sizeof(tun->err), "ustun: tunnel stream failed");
+            const char *why = c11_ios_last_error(tun->ios);
+            if (why != NULL && why[0] != '\0') {
+                snprintf(tun->err, sizeof(tun->err), "ustun: tunnel stream failed: %s", why);
+            } else {
+                snprintf(tun->err, sizeof(tun->err), "ustun: tunnel stream failed");
+            }
         }
     }
     pthread_mutex_unlock(&tun->mu);

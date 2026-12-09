@@ -20,7 +20,7 @@
 
 #define MACH_SERVICE "com.apple.CoreDevice.remotepairingd"
 #define PAIRING_ALREADY_PAIRED 1002
-#define BROWSE_TIMEOUT_SEC 10
+#define BROWSE_TIMEOUT_SEC 3
 
 struct remotepairing_tunnel {
     dispatch_queue_t queue;
