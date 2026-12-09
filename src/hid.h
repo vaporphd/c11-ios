@@ -22,6 +22,9 @@ void hid_session_close(hid_session *session);
 /* type: 0 contact, 1 release, 2 tap. Coordinates are 0..65535. */
 int hid_session_touch(hid_session *session, int type, uint16_t x, uint16_t y, char *err,
                       size_t errlen);
+/* hid_session_warm burns the gesture dtuhidd drops after a connection, so the
+ * first real touch is immediate. */
+int hid_session_warm(hid_session *session);
 
 /* name: home, lock, volume-up, volume-down, mute, siri.
  * state: press, down, up, canceled. */
