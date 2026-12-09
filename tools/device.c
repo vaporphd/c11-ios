@@ -575,7 +575,10 @@ int main(int argc, char **argv) {
         int restart_capture = 0;
         if (input_active && st.aus == d.last_capture_aus) {
             d.capture_stall_seconds++;
-            if (d.capture_stall_seconds >= 8) {
+            /* Five seconds of active input without a single new access unit
+             * is a frozen capture; eight made every such death a multi-second
+             * gap in the soak. */
+            if (d.capture_stall_seconds >= 5) {
                 restart_capture = 1;
                 d.capture_stall_seconds = 0;
             }
