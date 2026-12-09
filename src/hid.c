@@ -431,7 +431,9 @@ static void hid_warm_locked(hid_session *s) {
     if (getenv("C11_HID_DEBUG")) {
         fprintf(stderr, "hid: warmup start=%d end=%d (%s)\n", wr, we, ignored);
     }
-    usleep(1000 * 1000);
+    /* No extra settle sleep here: hid_warm_locked runs under s->mu, so it
+     * would block the first real touch for a full second. The warm gesture
+     * already consumed dtuhidd's dropped-gesture slot. */
     s->warmed = 1;
 }
 
