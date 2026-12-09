@@ -548,6 +548,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     pthread_mutex_t _pixelMu;
     CVPixelBufferRef _lastPixel;
     BOOL _reconnectScheduled;
+    BOOL _sourceAdapted;
     int _generation;
     NSInteger _warmupGeneration;
     int64_t _lastFrameNs;
@@ -590,13 +591,6 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
             fprintf(stderr, "publisher: sender codecs:%s\n", names.UTF8String);
         }
         _source = [_factory videoSourceForScreenCast:YES];
-        /* The device sends 60 fps, but the source adapter and the re-encoder
-         * do not need all of them: during a long drag the pipeline fell
-         * behind, the decoder backlog crossed its limit, and frames were
-         * dropped until an IDR. Keep the source at the 30 fps the gate
-         * requires while leaving room for a fast first picture; the decoder
-         * still sees every access unit. */
-        [_source adaptOutputFormatToWidth:_width height:_height fps:(_fps > 0 && _fps < 40 ? _fps : 40)];
         _capturer = [[C11Capturer alloc] init];
         _capturer.delegate = _source;
         _track = [_factory videoTrackWithSource:_source trackId:@"screen"];
@@ -621,6 +615,19 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 }
 
 - (void)pushPixelBuffer:(CVPixelBufferRef)pixelBuffer timestampNs:(int64_t)ts {
+    if (!_sourceAdapted) {
+        /* Adapt to the frame's own size: the CLI defaults (1170x2532) differ
+         * from the actual stream (1184x2576), and rescaling made the picture
+         * soft. Only the frame rate is capped; the decoder still sees every
+         * access unit. */
+        int frameWidth = (int)CVPixelBufferGetWidth(pixelBuffer);
+        int frameHeight = (int)CVPixelBufferGetHeight(pixelBuffer);
+        if (frameWidth > 0 && frameHeight > 0) {
+            int cap = _fps > 0 && _fps < 40 ? _fps : 40;
+            [_source adaptOutputFormatToWidth:frameWidth height:frameHeight fps:cap];
+            _sourceAdapted = YES;
+        }
+    }
     static uint64_t pushed;
     pushed++;
     __atomic_add_fetch(&_pushedCount, 1, __ATOMIC_RELAXED);
