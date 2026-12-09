@@ -347,7 +347,7 @@ int rsd_handshake_from_fd_uuid(int fd, const uint8_t uuid[16], rsd_handshake *ou
         snprintf(err, errlen, "rsd: encode handshake");
         return -1;
     }
-    xpc_message reply;
+    xpc_message reply = {0};
     if (rsd_request(fd, body, body_len, &reply, err, errlen) != 0) {
         return -1;
     }

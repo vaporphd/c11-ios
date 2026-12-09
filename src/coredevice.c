@@ -56,6 +56,9 @@ static void write_version(xpc_writer *w) {
 static int invoke_common(int fd, const char *feature, const char *action,
                          coredevice_input_ctx_fn input, void *ctx, xpc_message *reply, char *err,
                          size_t errlen) {
+    if (reply != NULL) {
+        reply->body = NULL;
+    }
     char device_id[37], invocation_id[37];
     coredevice_uuid(device_id);
     coredevice_uuid(invocation_id);
