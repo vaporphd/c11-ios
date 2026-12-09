@@ -342,6 +342,11 @@ static int reopen_screen(device *d, const char *udid) {
 }
 
 int main(int argc, char **argv) {
+    /* The supervisor redirects stdout to a file. Without line buffering the
+     * stats and failure lines sit in the buffer for minutes, so a post-mortem
+     * of a stream death reads stale data. */
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
     const char *udid = NULL;
     const char *control_addr = "127.0.0.1:7430";
     const char *signaling = NULL;
