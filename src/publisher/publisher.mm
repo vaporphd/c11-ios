@@ -1531,17 +1531,20 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
      * most of them. The 1/fps floor keeps bursts at the advertised rate and
      * still tracks wall time when the device slows down. */
     (void)duration;
+    int floorMs = 1000 / (_fps > 0 ? _fps : 60);
     /* Stamp the frame with the wall clock, not with the device's RTP delta.
      * The device declares ~60 fps while the tunnel really delivers ~30, so the
      * accumulated timeline ran ~1.7x ahead of real time; the receiver then
-     * held every frame in its jitter buffer until that "future" timestamp
+     * held every frame in its jitter buffer until its "future" timestamp
      * (jb 50-60 ms, growing with uptime). Arrival time is the honest media
-     * time; a burst that arrives together is clamped to 1 ms spacing so the
-     * timeline stays strictly increasing. */
+     * time. A burst delivered by one tunnel read still gets one frame interval
+     * between timestamps: stamping it 1 ms apart reads as ~1000 fps to the
+     * encoder's rate estimator, which then drops frames for a second or two. */
     int64_t now = c11_monotonic_ns();
     int64_t ts = now - _startWallNs;
-    if (ts <= _lastAuNs) {
-        ts = _lastAuNs + NSEC_PER_MSEC;
+    int64_t minNext = _lastAuNs + (int64_t)floorMs * NSEC_PER_MSEC;
+    if (ts < minNext) {
+        ts = minNext;
     }
     _lastAuNs = ts;
     _auTimestampNs = ts;
