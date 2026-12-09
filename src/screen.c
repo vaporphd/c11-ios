@@ -519,7 +519,7 @@ c11_ios_screen *c11_ios_screen_open(c11_ios *ios, const char *udid, int64_t widt
         fprintf(stderr, "screen: udp port=%u receiver=%s sender=%s\n", screen->local_port,
                 params.receiver_ip, params.sender_ip);
     }
-    xpc_message reply;
+    xpc_message reply = {0};
     if (coredevice_invoke_ctx(screen->service_fd, START_FEATURE, START_ACTION, start_input,
                               &params, &reply, err, sizeof(err)) != 0) {
         api_set_error(ios, err);
@@ -612,7 +612,7 @@ void c11_ios_screen_close(c11_ios_screen *screen) {
         screen->started = 0;
     }
     if (screen->service_fd >= 0) {
-        xpc_message reply;
+        xpc_message reply = {0};
         char err[128] = {0};
         (void)coredevice_invoke_ctx(screen->service_fd, STOP_FEATURE, STOP_ACTION, stop_input, NULL,
                                     &reply, err, sizeof(err));

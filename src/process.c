@@ -200,7 +200,7 @@ int process_session_list(process_session *session, proc_entry **out, size_t *cou
         snprintf(err, errlen, "process: no session");
         return -1;
     }
-    xpc_message reply;
+    xpc_message reply = {0};
     if (coredevice_invoke(session->fd, LIST_PROCESSES, NULL, NULL, &reply, err, errlen) != 0) {
         return -1;
     }
@@ -216,7 +216,7 @@ int process_session_launch(process_session *session, const char *bundle_id, int 
         return -1;
     }
     input_ctx ctx = {.bundle_id = bundle_id, .terminate_existing = terminate_existing, .pid = 0};
-    xpc_message reply;
+    xpc_message reply = {0};
     if (coredevice_invoke_ctx(session->fd, LAUNCH_FEATURE, NULL, launch_input, &ctx, &reply, err,
                               errlen) != 0) {
         return -1;
@@ -276,7 +276,7 @@ int process_session_terminate(process_session *session, const char *bundle_id, c
         return 0; /* not running */
     }
     input_ctx ctx = {.bundle_id = bundle_id, .terminate_existing = 0, .pid = pid};
-    xpc_message reply;
+    xpc_message reply = {0};
     if (coredevice_invoke_ctx(session->fd, SIGNAL_FEATURE, NULL, signal_input, &ctx, &reply, err,
                               errlen) != 0) {
         return -1;

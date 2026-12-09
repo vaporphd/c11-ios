@@ -52,7 +52,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    xpc_message reply;
+    xpc_message reply = {0};
     int rc = 1;
     if (coredevice_invoke(fd, CAPTURE_FEATURE, CAPTURE_ACTION, capture_input, &reply, err,
                           sizeof(err)) != 0) {

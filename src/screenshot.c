@@ -61,7 +61,7 @@ int screenshot_session_capture(screenshot_session *session, char **png, size_t *
         snprintf(err, errlen, "screenshot: no session");
         return -1;
     }
-    xpc_message reply;
+    xpc_message reply = {0};
     if (coredevice_invoke(session->fd, CAPTURE_FEATURE, CAPTURE_ACTION, capture_input, &reply, err,
                           errlen) != 0) {
         return -1;

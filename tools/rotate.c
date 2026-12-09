@@ -147,7 +147,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    xpc_message reply;
+    xpc_message reply = {0};
     uint8_t frame[2048];
     size_t frame_len = xpcw_wrap(frame, sizeof(frame),
                                  XPC_FLAG_ALWAYS_SET | XPC_FLAG_DATA_PRESENT | XPC_FLAG_WANTING_REPLY,
