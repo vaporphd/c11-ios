@@ -499,14 +499,18 @@ int main(int argc, char **argv) {
             }
             if (reopen_screen(&d, udid) == 0) {
                 restarts = 0;
-            } else if (++restarts >= 15) {
-                fprintf(stderr, "c11-ios-device: screen restart failed %d times, giving up\n",
-                        restarts);
-                break;
             } else {
-                /* Short backoff: most failures are the device still closing the
-                 * previous lockdown session, which clears in a second or two. */
-                sleep(1);
+                /* Never give up: exiting hands the process to the supervisor,
+                 * which adds a backoff and loses the warm HID session, turning
+                 * a transient lockdown refusal into a five-second hole. Most
+                 * failures clear within a retry or two. */
+                restarts++;
+                if (restarts == 1 || restarts % 10 == 0) {
+                    fprintf(stderr, "c11-ios-device: screen restart failed %d times, retrying\n",
+                            restarts);
+                    fflush(stderr);
+                }
+                sleep(restarts < 5 ? 1 : 2);
             }
         }
 
