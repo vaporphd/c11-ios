@@ -38,6 +38,35 @@ static int64_t c11_monotonic_ns(void) {
 
 #pragma mark - H.264 decoder
 
+/* Pipeline timing, shared by the decoder and the encoder wrapper. The tap to
+ * feedback budget (#427) is spent across several stages; these counters split
+ * the sender half into "device AU -> decoded frame" and "frame -> encoded AU"
+ * so the rest (pacer, network, jitter buffer) can be attributed instead of
+ * guessed. Lifetime averages; reset when the publisher is recreated. */
+static uint64_t g_decode_us_sum;
+static uint64_t g_decode_us_count;
+static uint64_t g_decode_us_max;
+static uint64_t g_queue_us_sum;
+static uint64_t g_queue_us_count;
+static uint64_t g_queue_us_max;
+static uint64_t g_last_push_ns;
+static uint64_t g_encode_us_sum;
+static uint64_t g_encode_us_count;
+static uint64_t g_encode_us_max;
+
+static void timing_add(uint64_t *sum, uint64_t *count, uint64_t *max, uint64_t us) {
+    __atomic_add_fetch(sum, us, __ATOMIC_RELAXED);
+    __atomic_add_fetch(count, 1, __ATOMIC_RELAXED);
+    uint64_t prev = __atomic_load_n(max, __ATOMIC_RELAXED);
+    while (us > prev && !__atomic_compare_exchange_n(max, &prev, us, 0, __ATOMIC_RELAXED,
+                                                     __ATOMIC_RELAXED)) {
+    }
+}
+
+static double timing_avg_ms(uint64_t sum, uint64_t count) {
+    return count == 0 ? 0.0 : (double)__atomic_load_n(&sum, __ATOMIC_RELAXED) / (double)count / 1000.0;
+}
+
 @interface C11Decoder : NSObject
 @property(nonatomic, copy) void (^onFrame)(CVPixelBufferRef pixelBuffer, int64_t timestampNs);
 - (void)decodeAnnexB:(const uint8_t *)data length:(size_t)len timestampNs:(int64_t)ts;
@@ -47,7 +76,7 @@ static int64_t c11_monotonic_ns(void) {
 
 @interface C11Decoder ()
 - (BOOL)rebuildFormat;
-- (void)decodeUnit:(NSData *)copy timestampNs:(int64_t)ts;
+- (void)decodeUnit:(NSData *)copy timestampNs:(int64_t)ts arrivalNs:(int64_t)arrival;
 @end
 
 static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFrameRefCon,
@@ -65,12 +94,19 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     size_t _ppsLen;
     int _pending;
     uint64_t _dropped;
+    /* Access units in flight, keyed by their media timestamp: the VT output
+     * callback runs on VideoToolbox's own queue and needs the arrival time to
+     * report the decode stage. */
+    NSMutableDictionary<NSNumber *, NSNumber *> *_arrivals;
+    pthread_mutex_t _arrivalMu;
 }
 
 - (instancetype)init {
     self = [super init];
     if (self) {
         _queue = dispatch_queue_create("c11.publisher.decoder", DISPATCH_QUEUE_SERIAL);
+        _arrivals = [NSMutableDictionary dictionary];
+        pthread_mutex_init(&_arrivalMu, NULL);
     }
     return self;
 }
@@ -178,6 +214,21 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     }
     CVPixelBufferRef pixel = (CVPixelBufferRef)CFRetain(imageBuffer);
     int64_t ts = (int64_t)(uintptr_t)sourceFrameRefCon;
+    int64_t arrival = 0;
+    pthread_mutex_lock(&decoder->_arrivalMu);
+    NSNumber *registered = decoder->_arrivals[@(ts)];
+    if (registered != nil) {
+        arrival = registered.longLongValue;
+        [decoder->_arrivals removeObjectForKey:@(ts)];
+    }
+    pthread_mutex_unlock(&decoder->_arrivalMu);
+    if (arrival > 0) {
+        int64_t now = c11_monotonic_ns();
+        if (now > arrival) {
+            timing_add(&g_decode_us_sum, &g_decode_us_count, &g_decode_us_max,
+                       (uint64_t)((now - arrival) / 1000));
+        }
+    }
     if (decoder.onFrame) {
         decoder.onFrame(pixel, ts);
     }
@@ -202,13 +253,14 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         return;
     }
     NSData *copy = [NSData dataWithBytes:data length:len];
+    int64_t arrival = c11_monotonic_ns();
     dispatch_async(_queue, ^{
-        [self decodeUnit:copy timestampNs:ts];
+        [self decodeUnit:copy timestampNs:ts arrivalNs:arrival];
         __atomic_sub_fetch(&self->_pending, 1, __ATOMIC_RELAXED);
     });
 }
 
-- (void)decodeUnit:(NSData *)copy timestampNs:(int64_t)ts {
+- (void)decodeUnit:(NSData *)copy timestampNs:(int64_t)ts arrivalNs:(int64_t)arrival {
     const uint8_t *bytes = (const uint8_t *)copy.bytes;
     size_t total = copy.length;
 
@@ -316,10 +368,18 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
             CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync,
                                  key ? kCFBooleanFalse : kCFBooleanTrue);
         }
+        pthread_mutex_lock(&_arrivalMu);
+        _arrivals[@(ts)] = @(arrival);
+        pthread_mutex_unlock(&_arrivalMu);
         VTDecodeFrameFlags flags = 0;
         VTDecodeInfoFlags info = 0;
         OSStatus dec = VTDecompressionSessionDecodeFrame(self->_session, sample, flags,
                                                          (void *)(uintptr_t)ts, &info);
+        if (dec != noErr) {
+            pthread_mutex_lock(&_arrivalMu);
+            [_arrivals removeObjectForKey:@(ts)];
+            pthread_mutex_unlock(&_arrivalMu);
+        }
         if (getenv("C11_PUBLISHER_DEBUG") && dec != noErr) {
             fprintf(stderr, "decoder: frame status=%d nals=%zu key=%d\n", (int)dec,
                     (size_t)avcc.length, key);
@@ -367,6 +427,98 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 - (void)pushFrame:(RTCVideoFrame *)frame {
     [self.delegate capturer:self didCaptureVideoFrame:frame];
 }
+@end
+
+#pragma mark - Encoder timing
+
+/* Forwards every call to the real encoder and records the wall time between
+ * encode: and the callback, which is the encoder queue plus VideoToolbox. */
+@interface C11TimingEncoder : NSObject <RTCVideoEncoder>
+@property(nonatomic, strong) id<RTCVideoEncoder> inner;
+@property(nonatomic, strong) RTCVideoEncoderCallback client;
+- (instancetype)initWithInner:(id<RTCVideoEncoder>)inner;
+@end
+
+@implementation C11TimingEncoder {
+    uint64_t _encodeStartNs;
+}
+
+- (instancetype)initWithInner:(id<RTCVideoEncoder>)inner {
+    self = [super init];
+    if (self) {
+        _inner = inner;
+    }
+    return self;
+}
+
+- (void)setCallback:(RTCVideoEncoderCallback)callback {
+    _client = callback;
+    if (callback == nil) {
+        [_inner setCallback:nil];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [_inner setCallback:^BOOL(RTCEncodedImage *frame, id<RTCCodecSpecificInfo> info) {
+      C11TimingEncoder *strong = weakSelf;
+      if (strong != nil) {
+          uint64_t start = __atomic_exchange_n(&strong->_encodeStartNs, 0, __ATOMIC_RELAXED);
+          if (start != 0) {
+              uint64_t now = (uint64_t)c11_monotonic_ns();
+              if (now > start) {
+                  timing_add(&g_encode_us_sum, &g_encode_us_count, &g_encode_us_max,
+                             (now - start) / 1000);
+              }
+          }
+      }
+      return callback(frame, info);
+    }];
+}
+
+- (NSInteger)startEncodeWithSettings:(RTCVideoEncoderSettings *)settings
+                       numberOfCores:(int)numberOfCores {
+    return [_inner startEncodeWithSettings:settings numberOfCores:numberOfCores];
+}
+
+- (NSInteger)releaseEncoder {
+    return [_inner releaseEncoder];
+}
+
+- (NSInteger)encode:(RTCVideoFrame *)frame
+    codecSpecificInfo:(id<RTCCodecSpecificInfo>)info
+           frameTypes:(NSArray<NSNumber *> *)frameTypes {
+    uint64_t now = (uint64_t)c11_monotonic_ns();
+    __atomic_store_n(&_encodeStartNs, now, __ATOMIC_RELAXED);
+    uint64_t pushed = __atomic_exchange_n(&g_last_push_ns, 0, __ATOMIC_RELAXED);
+    if (pushed != 0 && now > pushed) {
+        timing_add(&g_queue_us_sum, &g_queue_us_count, &g_queue_us_max, (now - pushed) / 1000);
+    }
+    return [_inner encode:frame codecSpecificInfo:info frameTypes:frameTypes];
+}
+
+- (int)setBitrate:(uint32_t)bitrateKbit framerate:(uint32_t)framerate {
+    return [_inner setBitrate:bitrateKbit framerate:framerate];
+}
+
+- (NSString *)implementationName {
+    return [_inner implementationName];
+}
+
+- (RTCVideoEncoderQpThresholds *)scalingSettings {
+    return [_inner scalingSettings];
+}
+
+- (NSInteger)resolutionAlignment {
+    return _inner.resolutionAlignment;
+}
+
+- (BOOL)applyAlignmentToAllSimulcastLayers {
+    return _inner.applyAlignmentToAllSimulcastLayers;
+}
+
+- (BOOL)supportsNativeHandle {
+    return _inner.supportsNativeHandle;
+}
+
 @end
 
 #pragma mark - Encoder factory
@@ -420,7 +572,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
             fprintf(stderr, "publisher: createEncoder H264 -> %s\n", encoder == nil ? "nil" : "ok");
             fflush(stderr);
         }
-        return encoder;
+        return encoder != nil ? [[C11TimingEncoder alloc] initWithInner:encoder] : nil;
     }
     id<RTCVideoEncoder> encoder = [self.inner createEncoder:info];
     if (getenv("C11_PUBLISHER_DEBUG")) {
@@ -428,7 +580,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
                 encoder == nil ? "nil" : "ok");
         fflush(stderr);
     }
-    return encoder;
+    return encoder != nil ? [[C11TimingEncoder alloc] initWithInner:encoder] : nil;
 }
 
 @end
@@ -469,6 +621,9 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
 @property(nonatomic, assign) double fps;
 @property(nonatomic, assign) int width;
 @property(nonatomic, assign) int height;
+@property(nonatomic, assign) double pacerMs;
+@property(nonatomic, assign) uint64_t nacks;
+@property(nonatomic, assign) uint64_t retransmitted;
 @property(nonatomic, copy) NSString *limitation;
 @end
 
@@ -552,6 +707,9 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     int _generation;
     NSInteger _warmupGeneration;
     int64_t _lastFrameNs;
+    int64_t _startWallNs;
+    int64_t _startAuNs;
+    int64_t _lastAuNs;
 }
 
 - (instancetype)initWithURL:(NSString *)url
@@ -568,6 +726,8 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         _fps = fps;
         _queue = dispatch_queue_create("c11.publisher", DISPATCH_QUEUE_SERIAL);
         _lastFrameNs = 0;
+        _startWallNs = c11_monotonic_ns();
+        _startAuNs = 0;
         _peers = [NSMutableDictionary dictionary];
         _pendingIce = [NSMutableDictionary dictionary];
         _pendingLocal = [NSMutableDictionary dictionary];
@@ -628,6 +788,7 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
             _sourceAdapted = YES;
         }
     }
+    __atomic_store_n(&g_last_push_ns, (uint64_t)c11_monotonic_ns(), __ATOMIC_RELAXED);
     static uint64_t pushed;
     pushed++;
     __atomic_add_fetch(&_pushedCount, 1, __ATOMIC_RELAXED);
@@ -1175,6 +1336,17 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
                 NSNumber *fps = (NSNumber *)stat.values[@"framesPerSecond"];
                 NSNumber *w = (NSNumber *)stat.values[@"frameWidth"];
                 NSNumber *h = (NSNumber *)stat.values[@"frameHeight"];
+                /* Pacer delay is the sender queue between the encoder and the
+                 * wire: totalPacketSendDelay / packetsSent. It is the stage
+                 * between our encode timing and the receiver's jitter buffer. */
+                NSNumber *sendDelay = (NSNumber *)stat.values[@"totalPacketSendDelay"];
+                NSNumber *nacks = (NSNumber *)stat.values[@"nackCount"];
+                NSNumber *retrans = (NSNumber *)stat.values[@"retransmittedPacketsSent"];
+                if (sendDelay != nil && packets.doubleValue > 0) {
+                    snap.pacerMs = sendDelay.doubleValue / packets.doubleValue * 1000.0;
+                }
+                snap.nacks = nacks.unsignedLongLongValue;
+                snap.retransmitted = retrans.unsignedLongLongValue;
                 NSString *reason = (NSString *)stat.values[@"qualityLimitationReason"];
                 snap.bytesSent = bytes.unsignedLongLongValue;
                 snap.packetsSent = packets.unsignedLongLongValue;
@@ -1204,10 +1376,13 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
                   fprintf(stderr,
                           "publisher: stats viewer=%s bytes=%llu packets=%llu "
                           "frames=%llu keys=%llu fps=%.1f size=%dx%d reason=%s "
+                          "pacer=%.1fms nack=%llu retx=%llu "
                           "written=%llu decoded=%llu pushed=%llu source=%llu\n",
                           viewer.UTF8String, snap.bytesSent, snap.packetsSent,
                           snap.framesEncoded, snap.keyframes, snap.fps, snap.width,
-                          snap.height, snap.limitation.UTF8String,
+                          snap.height, snap.limitation.UTF8String, snap.pacerMs,
+                          (unsigned long long)snap.nacks,
+                          (unsigned long long)snap.retransmitted,
                           (unsigned long long)__atomic_load_n(&inner->_writtenCount,
                                                              __ATOMIC_RELAXED),
                           (unsigned long long)__atomic_load_n(&inner->_decodedCount,
@@ -1229,8 +1404,23 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     out->connected = _connected ? 1 : 0;
     out->written = __atomic_load_n(&_writtenCount, __ATOMIC_RELAXED);
     out->decoded = __atomic_load_n(&_decodedCount, __ATOMIC_RELAXED);
+    /* How far the media timeline has run ahead of wall time. A persistent
+     * positive drift is frames stamped later than they are sent: the receiver
+     * holds each one in its jitter buffer until its timestamp, so latency and
+     * variance grow with the drift. */
+    if (_startAuNs != 0) {
+        int64_t wall = (c11_monotonic_ns() - _startWallNs) / 1000000;
+        int64_t media = (_auTimestampNs - _startAuNs) / 1000000;
+        out->media_drift_ms = (double)(media - wall);
+    }
     out->pushed = __atomic_load_n(&_pushedCount, __ATOMIC_RELAXED);
     out->dropped = [_decoder droppedFrames];
+    out->decode_ms = timing_avg_ms(g_decode_us_sum, g_decode_us_count);
+    out->decode_ms_max = (double)__atomic_load_n(&g_decode_us_max, __ATOMIC_RELAXED) / 1000.0;
+    out->queue_ms = timing_avg_ms(g_queue_us_sum, g_queue_us_count);
+    out->queue_ms_max = (double)__atomic_load_n(&g_queue_us_max, __ATOMIC_RELAXED) / 1000.0;
+    out->encode_ms = timing_avg_ms(g_encode_us_sum, g_encode_us_count);
+    out->encode_ms_max = (double)__atomic_load_n(&g_encode_us_max, __ATOMIC_RELAXED) / 1000.0;
 
     pthread_mutex_lock(&_statsMu);
     NSArray<C11ViewerSnapshot *> *snaps =
@@ -1245,6 +1435,11 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
         out->packets_sent += snap.packetsSent;
         out->frames_encoded += snap.framesEncoded;
         out->fps += snap.fps;
+        if (snap.pacerMs > out->pacer_ms) {
+            out->pacer_ms = snap.pacerMs;
+        }
+        out->nacks += snap.nacks;
+        out->retransmitted += snap.retransmitted;
         if (out->viewer_count >= C11_PUBLISHER_MAX_VIEWERS) {
             continue;
         }
@@ -1335,16 +1530,22 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
      * near-zero gaps make the source estimate a runaway frame rate and drop
      * most of them. The 1/fps floor keeps bursts at the advertised rate and
      * still tracks wall time when the device slows down. */
-    int floorMs = 1000 / (_fps > 0 ? _fps : 60);
-    int stepMs = duration > 0 ? duration : floorMs;
-    if (stepMs < floorMs) {
-        stepMs = floorMs;
+    (void)duration;
+    /* Stamp the frame with the wall clock, not with the device's RTP delta.
+     * The device declares ~60 fps while the tunnel really delivers ~30, so the
+     * accumulated timeline ran ~1.7x ahead of real time; the receiver then
+     * held every frame in its jitter buffer until that "future" timestamp
+     * (jb 50-60 ms, growing with uptime). Arrival time is the honest media
+     * time; a burst that arrives together is clamped to 1 ms spacing so the
+     * timeline stays strictly increasing. */
+    int64_t now = c11_monotonic_ns();
+    int64_t ts = now - _startWallNs;
+    if (ts <= _lastAuNs) {
+        ts = _lastAuNs + NSEC_PER_MSEC;
     }
-    if (stepMs > 1000) {
-        stepMs = 1000;
-    }
-    _auTimestampNs += (int64_t)stepMs * NSEC_PER_MSEC;
-    _lastFrameNs = c11_monotonic_ns();
+    _lastAuNs = ts;
+    _auTimestampNs = ts;
+    _lastFrameNs = now;
     [_decoder decodeAnnexB:data length:len timestampNs:_auTimestampNs];
 }
 
@@ -1381,23 +1582,18 @@ static void c11_decoder_output(void *decompressionOutputRefCon, void *sourceFram
     if (pixel == NULL) {
         return;
     }
-    /* Replays are pushed on a timer, not on a source frame. Advance the media
-     * timeline by the time since the last frame, within one frame interval:
-     * a fixed step drifts from the real cadence, and jumping to wall time can
-     * invert the delta and stamp replays 1 ns apart, which drives the encoder
-     * frame-rate estimate to hundreds of fps and makes H.264 encoding fail. */
-    int64_t floorNs = (int64_t)(1000 / (_fps > 0 ? _fps : 60)) * NSEC_PER_MSEC;
+    /* The frame is re-sent on a timer; its media time is the wall clock, like
+     * a fresh access unit. Keeping both paths on one timeline is what lets the
+     * receiver's jitter buffer stay shallow. */
     int64_t now = c11_monotonic_ns();
-    int64_t delta = _lastFrameNs > 0 ? now - _lastFrameNs : floorNs;
-    if (delta < NSEC_PER_MSEC) {
-        delta = NSEC_PER_MSEC;
+    int64_t ts = now - _startWallNs;
+    if (ts <= _lastAuNs) {
+        ts = _lastAuNs + NSEC_PER_MSEC;
     }
-    if (delta > 100 * NSEC_PER_MSEC) {
-        delta = floorNs;
-    }
+    _lastAuNs = ts;
+    _auTimestampNs = ts;
     _lastFrameNs = now;
-    _auTimestampNs += delta;
-    [self pushPixelBuffer:pixel timestampNs:_auTimestampNs];
+    [self pushPixelBuffer:pixel timestampNs:ts];
     CVPixelBufferRelease(pixel);
 }
 

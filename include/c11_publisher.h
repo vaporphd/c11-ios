@@ -86,6 +86,20 @@ typedef struct c11_publisher_stats {
     uint64_t packets_sent;
     uint64_t frames_encoded;
     double fps;
+    /* Sender-side split of the tap-to-feedback budget (#427): average and
+     * worst milliseconds for the decode and encode stages. */
+    double media_drift_ms; /* media clock minus wall clock */
+    double queue_ms; /* frame pushed to the source -> encoder called */
+    double queue_ms_max;
+    double decode_ms;
+    double decode_ms_max;
+    double encode_ms;
+    double encode_ms_max;
+    /* Worst pacer delay over viewers (totalPacketSendDelay / packetsSent) and
+     * the retransmission counters, all lifetime. */
+    double pacer_ms;
+    uint64_t nacks;
+    uint64_t retransmitted;
     c11_publisher_viewer_stats viewer[C11_PUBLISHER_MAX_VIEWERS];
 } c11_publisher_stats;
 

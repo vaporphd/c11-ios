@@ -356,6 +356,21 @@ static int parse_uint16(const json_value *v, uint16_t *out) {
     return 0;
 }
 
+/* Last touch request start, in monotonic milliseconds. The device side of the
+ * tap latency (touch handled by the OS, screen redrawn and captured, access
+ * unit written) is what remains after the control ack; measuring it here keeps
+ * the sender pipeline honest instead of guessing. */
+static uint64_t g_touch_start_ns;
+
+uint64_t control_last_touch_ns(void) {
+    return __atomic_load_n(&g_touch_start_ns, __ATOMIC_RELAXED);
+}
+
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 static uint64_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -429,6 +444,11 @@ static void handle_touch(control_server *s, int fd, const control_request *req) 
         json_free(body);
         send_error(fd, 400, "type, x and y are required");
         return;
+    }
+    /* A tap is what the latency budget measures; record when it starts so the
+     * device-side reaction (redraw, capture, encoder) can be subtracted. */
+    if (touch_type == 2) {
+        __atomic_store_n(&g_touch_start_ns, now_ns(), __ATOMIC_RELAXED);
     }
     uint64_t hid_started = now_ms();
     pthread_mutex_lock(&s->hid_mu);

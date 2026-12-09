@@ -56,4 +56,8 @@ json_value *control_json_body(const control_request *req, char *err, size_t errl
  * the capture watchdog. */
 void control_hid_stats(control_server *s, uint64_t *calls, time_t *last_at);
 
+/* Monotonic nanoseconds of the last tap request start, or 0. Used to split
+ * the tap-to-feedback budget into device-side and sender-side halves. */
+uint64_t control_last_touch_ns(void);
+
 #endif /* C11_IOS_CONTROL_H */
