@@ -1570,12 +1570,15 @@ static int parse_addr(const char *addr, char *host, size_t hostlen, char *port, 
 static void *hid_prewarm_thread(void *arg) {
     control_server *s = arg;
     char err[256] = {0};
+    /* Hold hid_mu for the open (one tunnel, no competing open from /touch) but
+     * not for the warm: a real touch can use the session immediately and pays
+     * the 60 ms warm gesture at most. */
     pthread_mutex_lock(&s->hid_mu);
     hid_session *hid = hid_session_get(s, err, sizeof(err));
+    pthread_mutex_unlock(&s->hid_mu);
     if (hid != NULL) {
         hid_session_warm(hid);
     }
-    pthread_mutex_unlock(&s->hid_mu);
     return NULL;
 }
 
