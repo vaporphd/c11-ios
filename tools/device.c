@@ -68,7 +68,20 @@ typedef struct {
     int capture_stall_seconds;
     time_t last_key_request;
     int key_requests_since_decode;
+
+    /* Device-side half of the tap budget: tap request start -> first AU after
+     * it reaches the publisher. The rest is decode/encode/pacer/jitter. */
+    uint64_t last_tap_measured_ns;
+    uint64_t tap_au_sum_us;
+    uint64_t tap_au_count;
+    uint64_t tap_au_max_us;
 } device;
+
+static uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 static void on_keyframe_request(void *ctx) {
     device *d = ctx;
@@ -88,6 +101,23 @@ static void on_au(void *ctx, const c11_ios_rtp_au *au) {
     device *d = ctx;
     if (au == NULL || au->data == NULL || au->len == 0) {
         return;
+    }
+    uint64_t tap = control_last_touch_ns();
+    if (tap > 0 && tap != __atomic_load_n(&d->last_tap_measured_ns, __ATOMIC_RELAXED)) {
+        uint64_t now = monotonic_ns();
+        /* Only the first AU after the tap belongs to it; a later one is just
+         * steady-state video. 500 ms covers a busy device without mixing taps. */
+        if (now > tap && now - tap < 500ull * 1000000ull) {
+            __atomic_store_n(&d->last_tap_measured_ns, tap, __ATOMIC_RELAXED);
+            uint64_t us = (now - tap) / 1000ull;
+            __atomic_add_fetch(&d->tap_au_sum_us, us, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&d->tap_au_count, 1, __ATOMIC_RELAXED);
+            uint64_t prev = __atomic_load_n(&d->tap_au_max_us, __ATOMIC_RELAXED);
+            while (us > prev &&
+                   !__atomic_compare_exchange_n(&d->tap_au_max_us, &prev, us, 0,
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            }
+        }
     }
     control_publish_au(d->control, au->data, au->len, au->keyframe);
     if (au->keyframe) {
@@ -229,6 +259,44 @@ static void metrics(json_writer *w, void *ctx) {
     jw_element(w);
     jw_key(w, "frames_encoded");
     jw_int(w, (long long)pub.frames_encoded);
+    jw_element(w);
+    jw_key(w, "media_drift_ms");
+    jw_double(w, pub.media_drift_ms);
+    jw_element(w);
+    jw_key(w, "queue_ms");
+    jw_double(w, pub.queue_ms);
+    jw_element(w);
+    jw_key(w, "queue_ms_max");
+    jw_double(w, pub.queue_ms_max);
+    jw_element(w);
+    jw_key(w, "decode_ms");
+    jw_double(w, pub.decode_ms);
+    jw_element(w);
+    jw_key(w, "decode_ms_max");
+    jw_double(w, pub.decode_ms_max);
+    jw_element(w);
+    jw_key(w, "encode_ms");
+    jw_double(w, pub.encode_ms);
+    jw_element(w);
+    jw_key(w, "encode_ms_max");
+    jw_double(w, pub.encode_ms_max);
+    jw_element(w);
+    uint64_t tap_count = __atomic_load_n(&d->tap_au_count, __ATOMIC_RELAXED);
+    uint64_t tap_sum = __atomic_load_n(&d->tap_au_sum_us, __ATOMIC_RELAXED);
+    jw_key(w, "tap_to_au_ms");
+    jw_double(w, tap_count ? (double)tap_sum / (double)tap_count / 1000.0 : 0.0);
+    jw_element(w);
+    jw_key(w, "tap_to_au_ms_max");
+    jw_double(w, (double)__atomic_load_n(&d->tap_au_max_us, __ATOMIC_RELAXED) / 1000.0);
+    jw_element(w);
+    jw_key(w, "pacer_ms");
+    jw_double(w, pub.pacer_ms);
+    jw_element(w);
+    jw_key(w, "nacks");
+    jw_int(w, (long long)pub.nacks);
+    jw_element(w);
+    jw_key(w, "retransmitted");
+    jw_int(w, (long long)pub.retransmitted);
     jw_element(w);
     jw_key(w, "bytes_sent");
     jw_int(w, (long long)pub.bytes_sent);
