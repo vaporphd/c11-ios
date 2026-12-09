@@ -57,6 +57,7 @@ typedef struct {
     uint64_t last_written;
     uint64_t last_decoded;
     int decode_stall_seconds;
+    int decode_slow_seconds;
     uint64_t key_requests;
     uint64_t decoder_resets;
     uint64_t capture_restarts;
@@ -530,6 +531,17 @@ int main(int argc, char **argv) {
         int restart_decode = 0;
         time_t request_at = 0;
         pthread_mutex_lock(&d.stats_mu);
+        /* A decoder can keep producing a trickle while dropping most of the
+         * input: after a long viewer-churn run it fell to ~5 fps from 44 AUs/s
+         * and only a process restart recovered it. Treat "many AUs in, almost
+         * no frames out" as a stall and reset the decoder. */
+        int aus_in = (int)(d.written - d.last_written);
+        int frames_out = (int)(pub.decoded - d.last_decoded);
+        if (pub.viewer_count > 0 && aus_in > 20 && frames_out < 5) {
+            d.decode_slow_seconds++;
+        } else {
+            d.decode_slow_seconds = 0;
+        }
         if (pub.viewer_count > 0 && d.written > d.last_written &&
             pub.decoded == d.last_decoded) {
             d.decode_stall_seconds++;
@@ -557,6 +569,10 @@ int main(int argc, char **argv) {
         }
         d.last_written = d.written;
         d.last_decoded = pub.decoded;
+        if (d.decode_slow_seconds >= 3) {
+            d.decode_slow_seconds = 0;
+            restart_decode = 1;
+        }
         pthread_mutex_unlock(&d.stats_mu);
         (void)request_at;
         if (need_key) {
