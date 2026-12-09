@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 static int connect_host(const char *host, int port) {
@@ -33,6 +34,10 @@ static int connect_host(const char *host, int port) {
     int one = 1;
     /* A peer that vanishes mid-write must surface as an error, not SIGPIPE. */
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    /* A dead tunnel must not hold an XPC write for seconds: the control API
+     * serialises HID calls, so one stuck write stalls every touch behind it. */
+    struct timeval timeout = {2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     return fd;
 }
 

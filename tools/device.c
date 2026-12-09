@@ -60,6 +60,9 @@ typedef struct {
     uint64_t key_requests;
     uint64_t decoder_resets;
     uint64_t capture_restarts;
+    uint64_t screen_restarts;
+    uint64_t screen_open_failures;
+    char screen_error[192];
     uint64_t last_capture_aus;
     int capture_stall_seconds;
     time_t last_key_request;
@@ -308,10 +311,30 @@ static void metrics(json_writer *w, void *ctx) {
     jw_int(w, (long long)decoder_resets);
     pthread_mutex_lock(&d->stats_mu);
     uint64_t capture_restarts = d->capture_restarts;
+    uint64_t screen_restarts = d->screen_restarts;
+    uint64_t screen_open_failures = d->screen_open_failures;
+    char screen_error[sizeof(d->screen_error)];
+    snprintf(screen_error, sizeof(screen_error), "%s", d->screen_error);
     pthread_mutex_unlock(&d->stats_mu);
     jw_element(w);
     jw_key(w, "capture_restarts");
     jw_int(w, (long long)capture_restarts);
+    jw_element(w);
+    jw_key(w, "screen_restarts");
+    jw_int(w, (long long)screen_restarts);
+    jw_element(w);
+    jw_key(w, "screen_open_failures");
+    jw_int(w, (long long)screen_open_failures);
+    jw_element(w);
+    jw_key(w, "screen_error");
+    jw_string(w, screen_error);
+}
+
+static void record_screen_failure(device *d, const char *why) {
+    pthread_mutex_lock(&d->stats_mu);
+    d->screen_open_failures++;
+    snprintf(d->screen_error, sizeof(d->screen_error), "%s", why != NULL ? why : "");
+    pthread_mutex_unlock(&d->stats_mu);
 }
 
 static int reopen_screen(device *d, const char *udid) {
@@ -324,13 +347,18 @@ static int reopen_screen(device *d, const char *udid) {
 
     c11_ios_screen *fresh = c11_ios_screen_open(d->ios, udid, d->width, d->height, on_au, d);
     if (fresh == NULL) {
-        fprintf(stderr, "c11-ios-device: screen restart failed: %s\n", c11_ios_last_error(d->ios));
+        const char *why = c11_ios_last_error(d->ios);
+        record_screen_failure(d, why);
+        fprintf(stderr, "c11-ios-device: screen restart failed: %s\n", why);
         fflush(stderr);
         return -1;
     }
     pthread_mutex_lock(&d->screen_mu);
     d->screen = fresh;
     pthread_mutex_unlock(&d->screen_mu);
+    pthread_mutex_lock(&d->stats_mu);
+    d->screen_restarts++;
+    pthread_mutex_unlock(&d->stats_mu);
 
     c11_ios_screen_stats_t st;
     memset(&st, 0, sizeof(st));
@@ -417,7 +445,27 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
 
-    d.screen = c11_ios_screen_open(ios, udid, width, height, on_au, &d);
+    d.screen = NULL;
+    /* A screen open can fail transiently right after a (re)start while the
+     * device still tears down the previous lockdown sessions ("tls: raw
+     * read"). Retry in place: the control API and the warmed HID session stay
+     * alive instead of handing the whole process to the supervisor. */
+    for (int attempt = 0; attempt < 20; attempt++) {
+        d.screen = c11_ios_screen_open(ios, udid, width, height, on_au, &d);
+        if (d.screen != NULL) {
+            break;
+        }
+        const char *why = c11_ios_last_error(ios);
+        record_screen_failure(&d, why);
+        fprintf(stderr, "c11-ios-device: screen open failed: %s (attempt %d/20)\n", why,
+                attempt + 1);
+        fflush(stderr);
+        int delay_ms = 500 << (attempt < 2 ? attempt : 2);
+        if (delay_ms > 2000) {
+            delay_ms = 2000;
+        }
+        usleep((useconds_t)delay_ms * 1000);
+    }
     if (d.screen == NULL) {
         fprintf(stderr, "c11-ios-device: screen: %s\n", c11_ios_last_error(ios));
         if (d.publisher != NULL) {
@@ -450,12 +498,14 @@ int main(int argc, char **argv) {
             }
             if (reopen_screen(&d, udid) == 0) {
                 restarts = 0;
-            } else if (++restarts >= 5) {
+            } else if (++restarts >= 15) {
                 fprintf(stderr, "c11-ios-device: screen restart failed %d times, giving up\n",
                         restarts);
                 break;
             } else {
-                sleep(3);
+                /* Short backoff: most failures are the device still closing the
+                 * previous lockdown session, which clears in a second or two. */
+                sleep(1);
             }
         }
 
